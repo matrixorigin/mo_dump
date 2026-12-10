@@ -53,7 +53,7 @@ __Tips:__ 需要安装 <a href="https://go.dev/doc/install" target="_blank">Go</
 
 恢复脚本先保存原 `@@SESSION.sql_mode`，在恢复期间临时移除 `NO_BACKSLASH_ESCAPES`，保证数据字符串和 CSV 路径的转义有效，成功结束后恢复原 mode。每个视图使用独立于脚本级变量的临时变量保存当前 mode，通过 `SET SESSION sql_mode` 应用其持久化解析标志，并保留目标会话的非解析策略；成功执行该视图段落后恢复进入该段落时的 mode。不修改全局 SQL mode 或目标的 `lower_case_table_names`，目标仍需兼容的名称解析规则。导入客户端必须正确切分语句并支持这些会话设置，尤其是 `NO_BACKSLASH_ESCAPES` 字面量；不能仅凭导入退出码判断恢复完整。恢复不是原子操作，出错时可能留下部分对象或尚未恢复的会话设置。
 
-导出时先输出所有选中数据库的普通表及数据，再对选中的跨库视图统一依赖排序。未选中的外部对象和历史快照仍需在恢复环境中可用。
+导出时先输出所有选中数据库的普通表及数据（每个库内序列在前、属性图在后），再对选中的跨库视图统一依赖排序。未选中的外部对象和历史快照仍需在恢复环境中可用；视图或属性图引用的、导出时已不存在的表也同样需要。
 
 1. 执行下面的代码即可从 MatrixOrigin/mo_dump 源代码构建 `mo-dump` 二进制文件：
 
@@ -137,6 +137,8 @@ mo-dump -u dump -p xxx -h 127.0.0.1 -P 6001 -db db1 -tbl tbl1,tbl2,tbl3 > /tm/al
 ## 导出范围与完整性语义
 
 * 用户 `SEQUENCE` 会随整库/多库导出一并导出：mo-dump 按序列的**当前定义**（含 `ALTER SEQUENCE` 后的参数）重建 `CREATE SEQUENCE`，并回放其分配状态（`last_seq_num`/`is_called`），恢复后的序列从断点继续分配，不会重复使用已消费的值。脚本中序列先于依赖它的表导出。
+* SQL/PGQ 属性图（`CREATE PROPERTY GRAPH`，`mo_catalog.mo_tables.relkind` 为 `g`）随整库导出，也可用 `-tbl` 选中。mo-dump 导出 `SHOW CREATE PROPERTY GRAPH` 返回的声明（标识符全部加引号、不含库名，恢复到 `USE` 的目标库），并在前面加 `DROP PROPERTY GRAPH IF EXISTS`（不会删除同名的表或视图）。属性图没有数据；服务端创建属性图时会校验其声明的表和列，所以脚本在同一库的序列和表之后、所有视图之前创建属性图。mo-dump 不导出任何对象的授权（表、视图、序列和属性图都一样），恢复后需另行授权。
+* 服务端报告为 `INVALID` 的属性图（其声明已与表不符，例如声明的表已被删除、键列已被修改）仍按原声明导出，与引用已删除表的视图相同：导出成功、退出码不变，但 mo-dump 在标准错误输出 `modump warning: property graph ... is INVALID ...`，并在脚本中该图的 `CREATE` 之前加一行注释。属性图和视图一样在创建时校验、读取时重新绑定，所以恢复环境必须先具备该声明所需的表和列，否则导入会在该属性图处失败，其后的语句不会执行；用 `mysql --force` 导入时会跳过该属性图（目标中不存在）并继续执行，客户端退出码可能仍为 0。
 * `-no-data` 只导出定义：此时不回放序列进度，恢复后的序列从定义的 `START WITH` 开始分配；若序列的进度状态本身已不可回放（见下一条），只要定义仍合法，`-no-data` 仍可成功导出。
 * 序列状态回放使用三参数形式的 `SELECT setval('序列名', n, 第三参数)`，依赖当前 MatrixOne 主线版本的 `SETVAL` 语义（`SETVAL(n, true)` 后下一个 `NEXTVAL` 返回 n、`SETVAL(n, false)` 后返回 n+increment）；较旧版本服务器恢复该语句时行为可能不同。
 * 如果序列的分配状态无法被精确重建（例如 `ALTER SEQUENCE` 后 `last_seq_num` 越出当前的 `[MINVALUE, MAXVALUE]`，此时 `SETVAL` 在恢复时会拒绝），携带进度的导出会以明确错误失败，而不是生成一个到恢复阶段才失败的“成功”备份；此时可改用 `-no-data` 导出仍然合法的定义。

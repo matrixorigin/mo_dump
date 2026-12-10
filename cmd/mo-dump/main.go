@@ -390,6 +390,11 @@ func (opt *Options) dumpData(ctx context.Context, out *dumpSink) error {
 				return err
 			}
 		}
+		var invalidGraphs map[string]bool
+		invalidGraphs, err = invalidPropertyGraphs(ctx, db, opt.tables)
+		if err != nil {
+			return err
+		}
 		// Sequences must be created before the tables whose DEFAULT nextval
 		// references them, and property graphs after the tables they declare;
 		// views are collected and emitted after everything they can select
@@ -436,6 +441,9 @@ func (opt *Options) dumpData(ctx context.Context, out *dumpSink) error {
 				// A graph has no data. Like a table's DROP above, this never
 				// removes a same-named table or view: the server ignores one.
 				out.printf("DROP PROPERTY GRAPH IF EXISTS %s;\n", quoteIdentifier(tbl.Name))
+				if invalidGraphs[tbl.Name] {
+					out.printf("-- This property graph was INVALID when dumped: creating it needs the tables and columns it declares.\n")
+				}
 				showCreateTable(out, create, true)
 			case catalog.SystemViewRel:
 				// The definition and its creation mode were captured together above.
@@ -809,6 +817,58 @@ func getCreateTable(db, tbl string) (string, error) {
 			"invalid SHOW CREATE TABLE output for table `%s`.`%s`: missing CREATE statement head, got: %.80q", db, tbl, create)
 	}
 	return create, nil
+}
+
+// warnings receives notes about objects that are exported but whose restore
+// needs more than the dump carries. They do not change the exit status.
+var warnings io.Writer = os.Stderr
+
+// invalidPropertyGraphs returns the selected graphs of db that the server
+// reports as not VALID, and warns about each. Such a graph's declaration no
+// longer fits its tables, for example because a table it names was dropped.
+// The declaration is exported as it is, like a view over a dropped table:
+// creating it in the target needs those tables and columns.
+func invalidPropertyGraphs(ctx context.Context, db string, tables Tables) (map[string]bool, error) {
+	selected := make(map[string]bool)
+	for _, tbl := range tables {
+		if tbl.Kind == catalog.SystemGraphRel {
+			selected[tbl.Name] = true
+		}
+	}
+	if len(selected) == 0 {
+		return nil, nil
+	}
+	r, err := conn.QueryContext(ctx, "show property graphs from "+quoteIdentifier(db))
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	status := make(map[string]string, len(selected))
+	for r.Next() {
+		var name, state string
+		if err = r.Scan(&name, &state); err != nil {
+			return nil, err
+		}
+		status[name] = state
+	}
+	if err = r.Err(); err != nil {
+		return nil, err
+	}
+	invalid := make(map[string]bool)
+	for _, tbl := range tables {
+		if !selected[tbl.Name] || status[tbl.Name] == "VALID" {
+			continue
+		}
+		invalid[tbl.Name] = true
+		state := status[tbl.Name]
+		if state == "" {
+			state = "unknown"
+		}
+		fmt.Fprintf(warnings, "modump warning: property graph %s.%s is %s: its declaration no longer fits its tables, "+
+			"so restoring the dump fails at this graph unless the target has the tables and columns it declares\n",
+			quoteIdentifier(db), quoteIdentifier(tbl.Name), state)
+	}
+	return invalid, nil
 }
 
 // getCreatePropertyGraph returns a graph's stored declaration. The server

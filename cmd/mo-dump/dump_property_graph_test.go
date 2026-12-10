@@ -17,6 +17,7 @@ package main
 import (
 	"context"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -29,53 +30,77 @@ import (
 // A property graph is a relation of relkind 'g' with no data. The dump must
 // export its declaration instead of failing on the unknown kind, and replay it
 // after the tables it declares even when the catalog lists the graph first:
-// creating a graph checks its tables.
+// creating a graph checks its tables. A graph the server reports INVALID is
+// exported the same way, with a warning, since its restore needs tables the
+// dump does not carry.
 func TestDumpDataPropertyGraph(t *testing.T) {
-	_, mock := exportTestDB(t)
-	out := exportTestStdout(t)
+	const (
+		declaration = "CREATE PROPERTY GRAPH `g` VERTEX TABLES (`t` KEY (`id`))"
+		comment     = "-- This property graph was INVALID when dumped"
+	)
+	for _, status := range []string{"VALID", "INVALID"} {
+		t.Run(status, func(t *testing.T) {
+			_, mock := exportTestDB(t)
+			out := exportTestStdout(t)
+			var warned strings.Builder
+			saved := warnings
+			warnings = &warned
+			t.Cleanup(func() { warnings = saved })
 
-	opt := Options{
-		dbs:             []string{"d"},
-		tables:          Tables{{Name: "g"}, {Name: "t"}},
-		netBufferLength: 1024 * 1024,
+			opt := Options{
+				dbs:             []string{"d"},
+				tables:          Tables{{Name: "g"}, {Name: "t"}},
+				netBufferLength: 1024 * 1024,
+			}
+			mock.ExpectQuery("select datname, dat_type from mo_catalog.mo_database where datname = ?" + dbScopePredicate).WithArgs("d").
+				WillReturnRows(sqlmock.NewRows([]string{"datname", "dat_type"}).AddRow("d", ""))
+			mock.ExpectQuery("select relname,relkind from mo_catalog.mo_tables where reldatabase = ?"+
+				tablesScopePredicate+hiddenHelpersFor(false)+" and relname in (?,?)").WithArgs("d", "d", "g", "t").
+				WillReturnRows(sqlmock.NewRows([]string{"relname", "relkind"}).AddRow("g", "g").AddRow("t", "r"))
+			mock.ExpectQuery("show create property graph `d`.`g`").
+				WillReturnRows(sqlmock.NewRows([]string{"Property Graph", "Create Property Graph"}).AddRow("g", declaration))
+			mock.ExpectQuery("show create table `d`.`t`").
+				WillReturnRows(sqlmock.NewRows([]string{"Table", "Create Table"}).
+					AddRow("t", "CREATE TABLE `t` (\n  `id` int NOT NULL,\n  PRIMARY KEY (`id`)\n)"))
+			mock.ExpectQuery("show property graphs from `d`").
+				WillReturnRows(sqlmock.NewRows([]string{"Property_graphs_in_d", "Status"}).AddRow("g", status))
+			mock.ExpectQuery("select * from `d`.`t`").
+				WillReturnRows(sqlmock.NewRowsWithColumnDefinition(
+					sqlmock.NewColumn("id").OfType("INT", int64(0))).AddRow(int64(1)))
+
+			require.NoError(t, runDumpDataOverStdout(t, &opt, context.Background()))
+			require.NoError(t, mock.ExpectationsWereMet())
+
+			data, err := os.ReadFile(out.Name())
+			require.NoError(t, err)
+			got := string(data)
+			ordered := []string{
+				"DROP TABLE IF EXISTS `t`;",
+				"CREATE TABLE `t`",
+				"INSERT INTO `t` VALUES (1);",
+				"DROP PROPERTY GRAPH IF EXISTS `g`;",
+				declaration + ";",
+				"SET foreign_key_checks = 1;",
+			}
+			if status == "INVALID" {
+				ordered = slices.Insert(ordered, 4, comment)
+			}
+			at := 0
+			for _, want := range ordered {
+				i := strings.Index(got[at:], want)
+				require.GreaterOrEqual(t, i, 0, "%q missing or out of order in:\n%s", want, got)
+				at += i + len(want)
+			}
+			assert.NotContains(t, got, "select * from `d`.`g`", "a graph has no data to export")
+			if status == "VALID" {
+				assert.NotContains(t, got, comment)
+				assert.Empty(t, warned.String())
+			} else {
+				assert.Equal(t, "modump warning: property graph `d`.`g` is INVALID: its declaration no longer fits its tables, "+
+					"so restoring the dump fails at this graph unless the target has the tables and columns it declares\n", warned.String())
+			}
+		})
 	}
-	declaration := "CREATE PROPERTY GRAPH `g` VERTEX TABLES (`t` KEY (`id`))"
-
-	mock.ExpectQuery("select datname, dat_type from mo_catalog.mo_database where datname = ?" + dbScopePredicate).WithArgs("d").
-		WillReturnRows(sqlmock.NewRows([]string{"datname", "dat_type"}).AddRow("d", ""))
-	mock.ExpectQuery("select relname,relkind from mo_catalog.mo_tables where reldatabase = ?"+
-		tablesScopePredicate+hiddenHelpersFor(false)+" and relname in (?,?)").WithArgs("d", "d", "g", "t").
-		WillReturnRows(sqlmock.NewRows([]string{"relname", "relkind"}).AddRow("g", "g").AddRow("t", "r"))
-	mock.ExpectQuery("show create property graph `d`.`g`").
-		WillReturnRows(sqlmock.NewRows([]string{"Property Graph", "Create Property Graph"}).AddRow("g", declaration))
-	mock.ExpectQuery("show create table `d`.`t`").
-		WillReturnRows(sqlmock.NewRows([]string{"Table", "Create Table"}).
-			AddRow("t", "CREATE TABLE `t` (\n  `id` int NOT NULL,\n  PRIMARY KEY (`id`)\n)"))
-	mock.ExpectQuery("select * from `d`.`t`").
-		WillReturnRows(sqlmock.NewRowsWithColumnDefinition(
-			sqlmock.NewColumn("id").OfType("INT", int64(0))).AddRow(int64(1)))
-
-	require.NoError(t, runDumpDataOverStdout(t, &opt, context.Background()))
-	require.NoError(t, mock.ExpectationsWereMet())
-
-	data, err := os.ReadFile(out.Name())
-	require.NoError(t, err)
-	got := string(data)
-	ordered := []string{
-		"DROP TABLE IF EXISTS `t`;",
-		"CREATE TABLE `t`",
-		"INSERT INTO `t` VALUES (1);",
-		"DROP PROPERTY GRAPH IF EXISTS `g`;",
-		declaration + ";",
-		"SET foreign_key_checks = 1;",
-	}
-	at := 0
-	for _, want := range ordered {
-		i := strings.Index(got[at:], want)
-		require.GreaterOrEqual(t, i, 0, "%q missing or out of order in:\n%s", want, got)
-		at += i + len(want)
-	}
-	assert.NotContains(t, got, "select * from `d`.`g`", "a graph has no data to export")
 }
 
 // The graph partition goes last and keeps the catalog order among graphs;
