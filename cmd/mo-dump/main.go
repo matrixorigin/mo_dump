@@ -380,14 +380,20 @@ func (opt *Options) dumpData(ctx context.Context, out *dumpSink) error {
 					return err
 				}
 				stateSQL[i] = state
+			case catalog.SystemGraphRel:
+				createTable[i], err = getCreatePropertyGraph(db, tbl.Name)
+				if err != nil {
+					return err
+				}
 			default:
 				err = moerr.NewNotSupported(ctx, fmt.Sprintf("table: %s table type: %s", tbl.Name, tbl.Kind))
 				return err
 			}
 		}
 		// Sequences must be created before the tables whose DEFAULT nextval
-		// references them; views are collected and emitted after everything
-		// they can select from.
+		// references them, and property graphs after the tables they declare;
+		// views are collected and emitted after everything they can select
+		// from.
 		reorderDumpObjects(createTable, opt.tables, stateSQL)
 		bufPool := &sync.Pool{
 			New: func() any {
@@ -425,6 +431,11 @@ func (opt *Options) dumpData(ctx context.Context, out *dumpSink) error {
 				// comment at all, and the CREATE TABLE text is the same SQL the
 				// server accepted.
 				out.printf("DROP TABLE IF EXISTS %s;\n", quoteIdentifier(tbl.Name))
+				showCreateTable(out, create, true)
+			case catalog.SystemGraphRel:
+				// A graph has no data. Like a table's DROP above, this never
+				// removes a same-named table or view: the server ignores one.
+				out.printf("DROP PROPERTY GRAPH IF EXISTS %s;\n", quoteIdentifier(tbl.Name))
 				showCreateTable(out, create, true)
 			case catalog.SystemViewRel:
 				// The definition and its creation mode were captured together above.
@@ -467,25 +478,31 @@ func (opt *Options) dumpData(ctx context.Context, out *dumpSink) error {
 
 // reorderDumpObjects stably partitions one database's objects for restore:
 // sequences first — a table DEFAULT nextval requires the sequence to exist at
-// create time — while every other entry keeps its registry order; collected
-// views produce no per-object output in this loop and are emitted globally
-// after all selected databases. The parallel slices are reordered in place.
+// create time — and property graphs last, because creating a graph checks
+// the tables it declares; every other entry keeps its registry order.
+// Collected views produce no per-object output in this loop and are emitted
+// globally after all selected databases. The parallel slices are reordered in
+// place.
 func reorderDumpObjects(createTable []string, tables Tables, stateSQL []string) {
 	n := len(tables)
-	counts := [2]int{}
+	counts := [3]int{}
 	ranks := make([]int, n)
 	for i, tbl := range tables {
 		r := 1
-		if tbl.Kind == catalog.SystemSequenceRel {
+		switch tbl.Kind {
+		case catalog.SystemSequenceRel:
 			r = 0
+		case catalog.SystemGraphRel:
+			r = 2
 		}
 		ranks[i] = r
 		counts[r]++
 	}
-	starts := [2]int{}
+	starts := [3]int{}
 	// starts[r] is the write cursor for partition r: sequences write from 0,
-	// every other entry from counts[0]. next walks them in one stable pass.
-	for r := 1; r < 2; r++ {
+	// tables and views from counts[0], graphs after both. next walks them in
+	// one stable pass.
+	for r := 1; r < 3; r++ {
 		starts[r] = starts[r-1] + counts[r-1]
 	}
 	next := starts
@@ -790,6 +807,24 @@ func getCreateTable(db, tbl string) (string, error) {
 	if !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(create)), "CREATE ") {
 		return "", moerr.NewInternalErrorNoCtxf(
 			"invalid SHOW CREATE TABLE output for table `%s`.`%s`: missing CREATE statement head, got: %.80q", db, tbl, create)
+	}
+	return create, nil
+}
+
+// getCreatePropertyGraph returns a graph's stored declaration. The server
+// renders it with every identifier quoted and without the database, so it
+// replays in the database the dump is restored into. Replay checks the
+// declaration against the tables: a graph INVALID in the source, whose table
+// is gone, needs that table restored first, as a view over it does.
+func getCreatePropertyGraph(db, graph string) (string, error) {
+	r := conn.QueryRow("show create property graph " + quoteIdentifier(db) + "." + quoteIdentifier(graph))
+	var create string
+	if err := r.Scan(&graph, &create); err != nil {
+		return "", err
+	}
+	if !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(create)), "CREATE PROPERTY GRAPH ") {
+		return "", moerr.NewInternalErrorNoCtxf(
+			"invalid SHOW CREATE PROPERTY GRAPH output for `%s`.`%s`: missing CREATE PROPERTY GRAPH head, got: %.80q", db, graph, create)
 	}
 	return create, nil
 }
