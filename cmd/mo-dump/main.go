@@ -338,6 +338,13 @@ func (opt *Options) dumpData(ctx context.Context, out *dumpSink) error {
 			out.printf("DROP DATABASE IF EXISTS %s;\n", quoteIdentifier(db))
 			out.printf("%s ;\n", createDb)
 			out.printf("USE %s;\n\n\n", quoteIdentifier(db))
+		} else if len(opt.dbs) > 1 {
+			// Selected objects are written without their database so that a
+			// single-database selection restores into the session's database.
+			// With several databases each one needs its own context: without
+			// it, a same-named object of the next database would drop and
+			// replace the one just restored.
+			out.printf("USE %s;\n\n\n", quoteIdentifier(db))
 		}
 
 		if dbStruct.DBType == catalog.SystemDBTypeSubscription {
