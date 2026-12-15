@@ -157,19 +157,26 @@ func TestGetCreatePropertyGraphRequiresHead(t *testing.T) {
 // Selected objects carry no database name. With several databases, each
 // database's objects must run in that database: otherwise the second graph
 // `g` drops the first one and is created in its place. A single-database
-// selection keeps restoring into the session's database.
+// selection keeps restoring into the session's database, also when the
+// database is named twice.
 func TestDumpDataSelectedObjectsUseTheirDatabase(t *testing.T) {
 	declaration := func(db string) string {
 		return "CREATE PROPERTY GRAPH `g` VERTEX TABLES (`" + db + "_t` KEY (`id`))"
 	}
-	for _, dbs := range [][]string{{"a", "b"}, {"a"}} {
-		t.Run(strings.Join(dbs, ","), func(t *testing.T) {
+	for _, requested := range [][]string{{"a", "b"}, {"a"}, {"a", "a"}} {
+		t.Run(strings.Join(requested, ","), func(t *testing.T) {
 			_, mock := exportTestDB(t)
 			out := exportTestStdout(t)
-			opt := Options{dbs: dbs, tables: Tables{{Name: "g"}}, netBufferLength: 1024 * 1024}
-			for _, db := range dbs {
+			opt := Options{dbs: requested, tables: Tables{{Name: "g"}}, netBufferLength: 1024 * 1024}
+			var dbs []string
+			for _, db := range requested {
 				mock.ExpectQuery("select datname, dat_type from mo_catalog.mo_database where datname = ?" + dbScopePredicate).WithArgs(db).
 					WillReturnRows(sqlmock.NewRows([]string{"datname", "dat_type"}).AddRow(db, ""))
+				if !slices.Contains(dbs, db) {
+					dbs = append(dbs, db)
+				}
+			}
+			for _, db := range dbs {
 				mock.ExpectQuery("select relname,relkind from mo_catalog.mo_tables where reldatabase = ?"+
 					tablesScopePredicate+hiddenHelpersFor(false)+" and relname in (?)").WithArgs(db, db, "g").
 					WillReturnRows(sqlmock.NewRows([]string{"relname", "relkind"}).AddRow("g", "g"))
@@ -187,7 +194,7 @@ func TestDumpDataSelectedObjectsUseTheirDatabase(t *testing.T) {
 			got := string(data)
 			if len(dbs) == 1 {
 				assert.NotContains(t, got, "USE ", "a single-database selection restores into the session's database")
-				assert.Contains(t, got, "DROP PROPERTY GRAPH IF EXISTS `g`;\n"+declaration("a")+";")
+				assert.Equal(t, 1, strings.Count(got, "DROP PROPERTY GRAPH IF EXISTS `g`;\n"+declaration("a")+";"))
 				return
 			}
 			at := 0

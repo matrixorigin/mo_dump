@@ -378,8 +378,9 @@ func TestDumpViewDependencies(t *testing.T) {
 			output := captureIdentifierOutput(t, func() { err = runDumpDataOverStdout(t, &opt, context.Background()) })
 			if mode == "ordered" || mode == "nested forward shadow" || mode == "ansi quoted" {
 				require.NoError(t, err)
-				require.Contains(t, output, "DROP VIEW IF EXISTS `d`."+quoteIdentifier(parentName)+";\n"+parent+";")
-				require.Contains(t, output, "DROP VIEW IF EXISTS `d`.`a_child`;\n"+child+";")
+				require.NotContains(t, output, "USE ")
+				require.Contains(t, output, "DROP VIEW IF EXISTS "+quoteIdentifier(parentName)+";\n"+parent+";")
+				require.Contains(t, output, "DROP VIEW IF EXISTS `a_child`;\n"+child+";")
 				require.Less(t, strings.Index(output, parent), strings.Index(output, child))
 				require.Equal(t, 2, strings.Count(output, "SET SESSION sql_mode = @modump_saved_sql_mode;"))
 				require.True(t, strings.HasSuffix(output, "SET foreign_key_checks = 1;\n"))

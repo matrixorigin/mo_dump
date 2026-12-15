@@ -312,17 +312,30 @@ func (opt *Options) dumpData(ctx context.Context, out *dumpSink) error {
 	// variable names are case-insensitive.
 	out.printf("SET @MODUMP_SCRIPT_SAVED_SQL_MODE=@@SESSION.sql_mode;\nSET SESSION sql_mode=(SELECT TRIM(BOTH ',' FROM REPLACE(CONCAT(',',@@session.sql_mode,','),',NO_BACKSLASH_ESCAPES,',',')));\n\n\n")
 
+	// Resolve every database before writing any of them: how selected objects
+	// restore depends on how many distinct databases there are, and a
+	// database named twice is dumped once.
+	dbStructs := make([]Db, 0, len(opt.dbs))
+	seen := make(map[string]bool, len(opt.dbs))
 	for _, db := range opt.dbs {
 		var dbStruct Db
 		dbStruct, err = getDatabaseType(ctx, db, opt.sysAccount)
 		if err != nil {
 			return err
 		}
-
+		if !seen[dbStruct.Name] {
+			seen[dbStruct.Name] = true
+			dbStructs = append(dbStructs, dbStruct)
+		}
+	}
+	// A selection from one database is written without database names and
+	// restores into the session's database; views follow it there.
+	intoSession := !opt.emptyTables && len(dbStructs) == 1
+	for _, dbStruct := range dbStructs {
 		if dbStruct.DBType == catalog.SystemDBTypeSubscription && len(opt.confirmedPermanentTables) > 0 {
 			return moerr.NewInvalidInputf(ctx, "-confirm-permanent-table cannot validate subscription database %q", dbStruct.Name)
 		}
-		db = dbStruct.Name // Catalog identity, not the requested spelling.
+		db := dbStruct.Name // Catalog identity, not the requested spelling.
 		if opt.emptyTables {
 			opt.tables = nil
 		}
@@ -338,12 +351,11 @@ func (opt *Options) dumpData(ctx context.Context, out *dumpSink) error {
 			out.printf("DROP DATABASE IF EXISTS %s;\n", quoteIdentifier(db))
 			out.printf("%s ;\n", createDb)
 			out.printf("USE %s;\n\n\n", quoteIdentifier(db))
-		} else if len(opt.dbs) > 1 {
-			// Selected objects are written without their database so that a
-			// single-database selection restores into the session's database.
-			// With several databases each one needs its own context: without
-			// it, a same-named object of the next database would drop and
-			// replace the one just restored.
+		} else if !intoSession {
+			// Selected objects are written without their database. With
+			// several databases each one needs its own context: without it, a
+			// same-named object of the next database would drop and replace
+			// the one just restored.
 			out.printf("USE %s;\n\n\n", quoteIdentifier(db))
 		}
 
@@ -372,6 +384,7 @@ func (opt *Options) dumpData(ctx context.Context, out *dumpSink) error {
 				if err != nil {
 					return err
 				}
+				view.intoSession = intoSession
 				views = append(views, view)
 				createTable[i] = view.create
 			case catalog.SystemSequenceRel:

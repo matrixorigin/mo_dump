@@ -25,6 +25,9 @@ type dumpView struct {
 	name       viewName
 	create     string
 	definition *viewDefinition
+	// intoSession creates the view in the restore session's database, with
+	// the rest of a selection from one database.
+	intoSession bool
 }
 
 func (view dumpView) defaultDatabase() string {
