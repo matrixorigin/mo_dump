@@ -37,7 +37,7 @@ MatrixOne supports logical backups through the mo_dump utility. mo_dump is a com
 
 - **--local-infile**：默认值为 true，仅在参数 **-csv** 设置为 true 时生效。为 true 时，恢复脚本按 CSV 文件名从导入客户端的当前目录读取；搬迁备份时将 SQL 和 CSV 一起拷贝，并从 CSV 所在目录执行导入。为 false 时，脚本保留导出 CSV 的绝对路径，恢复服务器必须能访问该路径。
 
-- **-tbl [表名]**：可选参数。如果参数为空，则导出整个数据库。如果要备份指定表，则可以在命令中指定多个 `-tbl` 和表名。
+- **-tbl [表名]**：可选参数。如果参数为空，则导出整个数据库。如果要备份指定表，则可以在命令中指定多个 `-tbl` 和表名。选表导出不输出 `CREATE DATABASE`；只选一个库时也不输出 `USE`，脚本恢复到导入会话的当前库。同时选多个库时，每个库的对象之前输出 `USE` 该库，恢复环境中必须已有这些库。
 
 - **-confirm-permanent-table [表名]**：可重复的用户确认选项，允许单库整库导出包含名字具有历史临时表形态的永久表，详见下文。仅允许一个明确的 `-db`；不支持 `-db all`、多库、订阅库或与 `-tbl` 选表组合。
 
@@ -47,9 +47,9 @@ MatrixOne supports logical backups through the mo_dump utility. mo_dump is a com
 
 
 ### 构建 mo-dump 二进制文件
-__Tips:__ 需要安装 <a href="https://go.dev/doc/install" target="_blank">Go</a>（支持自动工具链选择的 Go 1.21 或更新版本）、C/C++ 编译器、`make`、`tar` 和 `shasum`。构建会选用 `go.mod` 指定的 Go 1.26.4，从固定版本 MatrixOne 模块的已校验源码归档构建静态 jemalloc，不需要安装整个 MatrixOne 内核或在运行时携带 jemalloc 动态库。
+__Tips:__ 需要安装 <a href="https://go.dev/doc/install" target="_blank">Go</a>（支持自动工具链选择的 Go 1.21 或更新版本）、C/C++ 编译器、`make`、`tar` 和 `shasum`。构建会选用 `go.mod` 指定的 Go 1.27.1，从固定版本 MatrixOne 模块的已校验源码归档构建静态 jemalloc，不需要安装整个 MatrixOne 内核或在运行时携带 jemalloc 动态库。
 
-视图依赖使用 MatrixOne `9dfe5c1be92e` 的完整 SQL parser；支持语法随该依赖版本演进，不再使用字符串匹配或手写 SQL 子集，对真实循环返回错误而不是无限重排。分析和恢复使用每个视图在 `mo_catalog.mo_tables.viewdef` 中持久化的源语句、默认库及解析模式，不使用导出连接的 SQL mode 猜测视图语法。保留源语句内容；持久化语句为 `ALTER VIEW` 时，仅将首个语句动词改为 `CREATE`，用于在空目标上重建视图。历史记录缺少模式字段时遵循服务端 legacy 规则。元数据缺失或损坏会明确报错；若 `DefaultDatabase` 缺失、为 null 或空字符串，且视图需要解析未限定数据库的物理关系，也会明确拒绝导出，不猜测其所属库就是创建默认库。无需默认库的常量、CTE-only 和全限定引用仍可导出。
+视图依赖使用 MatrixOne `923e81ad36a0` 的完整 SQL parser；支持语法随该依赖版本演进，不再使用字符串匹配或手写 SQL 子集，对真实循环返回错误而不是无限重排。分析和恢复使用每个视图在 `mo_catalog.mo_tables.viewdef` 中持久化的源语句、默认库及解析模式，不使用导出连接的 SQL mode 猜测视图语法。保留源语句内容；持久化语句为 `ALTER VIEW` 时，仅将首个语句动词改为 `CREATE`，用于在空目标上重建视图。历史记录缺少模式字段时遵循服务端 legacy 规则。元数据缺失或损坏会明确报错；若 `DefaultDatabase` 缺失、为 null 或空字符串，且视图需要解析未限定数据库的物理关系，也会明确拒绝导出，不猜测其所属库就是创建默认库。无需默认库的常量、CTE-only 和全限定引用仍可导出。
 
 恢复脚本先保存原 `@@SESSION.sql_mode`，在恢复期间临时移除 `NO_BACKSLASH_ESCAPES`，保证数据字符串和 CSV 路径的转义有效，成功结束后恢复原 mode。每个视图使用独立于脚本级变量的临时变量保存当前 mode，通过 `SET SESSION sql_mode` 应用其持久化解析标志，并保留目标会话的非解析策略；成功执行该视图段落后恢复进入该段落时的 mode。不修改全局 SQL mode 或目标的 `lower_case_table_names`，目标仍需兼容的名称解析规则。导入客户端必须正确切分语句并支持这些会话设置，尤其是 `NO_BACKSLASH_ESCAPES` 字面量；不能仅凭导入退出码判断恢复完整。恢复不是原子操作，出错时可能留下部分对象或尚未恢复的会话设置。
 
@@ -68,7 +68,7 @@ __Tips:__ 需要安装 <a href="https://go.dev/doc/install" target="_blank">Go</
 3. `make test` 会使用相同 Go 工具链及当前工作区 native 依赖运行测试。直接执行 Go 命令时先运行 `make jemalloc`，并设置：
 
     ```sh
-    export GOTOOLCHAIN=go1.26.4 GOWORK=off
+    export GOTOOLCHAIN=go1.27.1 GOWORK=off
     export CGO_CFLAGS="-I$PWD/thirdparties/install/include"
     export CGO_LDFLAGS="-L$PWD/thirdparties/install/lib"
     go test -mod=readonly ./...
@@ -137,7 +137,7 @@ mo-dump -u dump -p xxx -h 127.0.0.1 -P 6001 -db db1 -tbl tbl1,tbl2,tbl3 > /tm/al
 ## 导出范围与完整性语义
 
 * 用户 `SEQUENCE` 会随整库/多库导出一并导出：mo-dump 按序列的**当前定义**（含 `ALTER SEQUENCE` 后的参数）重建 `CREATE SEQUENCE`，并回放其分配状态（`last_seq_num`/`is_called`），恢复后的序列从断点继续分配，不会重复使用已消费的值。脚本中序列先于依赖它的表导出。
-* SQL/PGQ 属性图（`CREATE PROPERTY GRAPH`，`mo_catalog.mo_tables.relkind` 为 `g`）随整库导出，也可用 `-tbl` 选中。mo-dump 导出 `SHOW CREATE PROPERTY GRAPH` 返回的声明（标识符全部加引号、不含库名，恢复到 `USE` 的目标库），并在前面加 `DROP PROPERTY GRAPH IF EXISTS`（不会删除同名的表或视图）。属性图没有数据；服务端创建属性图时会校验其声明的表和列，所以脚本在同一库的序列和表之后、所有视图之前创建属性图。mo-dump 不导出任何对象的授权（表、视图、序列和属性图都一样），恢复后需另行授权。
+* SQL/PGQ 属性图（`CREATE PROPERTY GRAPH`，`mo_catalog.mo_tables.relkind` 为 `g`）随整库导出，也可用 `-tbl` 选中。mo-dump 导出 `SHOW CREATE PROPERTY GRAPH` 返回的声明（标识符全部加引号、不含库名，恢复到 `USE` 的目标库），并在前面加 `DROP PROPERTY GRAPH IF EXISTS`（不会删除同名的表或视图）。属性图没有数据；服务端创建属性图时会校验其声明的表和列，所以脚本在同一库的序列和表之后、所有视图之前创建属性图。使用 `GRAPH_TABLE` 的视图也可以导出：`GRAPH_TABLE` 中的图名不带库名，服务端在视图的默认库中解析它，所以这类视图和引用未限定表的视图一样需要持久化的默认库，并在该库的 `USE` 之后创建。mo-dump 不导出任何对象的授权（表、视图、序列和属性图都一样），恢复后需另行授权。
 * 服务端报告为 `INVALID` 的属性图（其声明已与表不符，例如声明的表已被删除、键列已被修改）仍按原声明导出，与引用已删除表的视图相同：导出成功、退出码不变，但 mo-dump 在标准错误输出 `modump warning: property graph ... is INVALID ...`，并在脚本中该图的 `CREATE` 之前加一行注释。属性图和视图一样在创建时校验、读取时重新绑定，所以恢复环境必须先具备该声明所需的表和列，否则导入会在该属性图处失败，其后的语句不会执行；用 `mysql --force` 导入时会跳过该属性图（目标中不存在）并继续执行，客户端退出码可能仍为 0。
 * `-no-data` 只导出定义：此时不回放序列进度，恢复后的序列从定义的 `START WITH` 开始分配；若序列的进度状态本身已不可回放（见下一条），只要定义仍合法，`-no-data` 仍可成功导出。
 * 序列状态回放使用三参数形式的 `SELECT setval('序列名', n, 第三参数)`，依赖当前 MatrixOne 主线版本的 `SETVAL` 语义（`SETVAL(n, true)` 后下一个 `NEXTVAL` 返回 n、`SETVAL(n, false)` 后返回 n+increment）；较旧版本服务器恢复该语句时行为可能不同。

@@ -128,6 +128,18 @@ func (c *viewReferenceCollector) walk(value reflect.Value, scope *viewCTEScope) 
 		case tree.SampleExpr:
 			columns, _ := node.GetColumns()
 			return c.walk(reflect.ValueOf(columns), scope)
+		case *tree.GraphTable:
+			// GRAPH_TABLE names its graph without a database, and the server
+			// binds it in the view's default database. Graphs are dumped
+			// before every view, so the edge orders nothing today, but the
+			// view needs its default database at restore. Labels name graph
+			// elements, not relations; the pattern's expressions may hold
+			// subqueries and are walked below.
+			if node.Graph != nil && !node.Graph.Empty() {
+				c.usesDefaultDatabase = true
+				c.refs[viewName{strings.Clone(c.defaultDatabase), strings.Clone(node.Graph.Compare())}] = struct{}{}
+			}
+			return c.children(value, scope)
 		case *tree.TableName:
 			name := string(node.ObjectName)
 			if name == "" {
