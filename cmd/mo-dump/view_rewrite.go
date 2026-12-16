@@ -17,6 +17,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -28,6 +29,7 @@ import (
 // statement text by the server's own scanner.
 type viewToken struct {
 	id         int
+	text       string
 	start, end int
 }
 
@@ -39,7 +41,7 @@ func scanViewTokens(ddl string, sqlMode string) ([]viewToken, bool) {
 	defer mysql.PutScanner(scanner)
 	var tokens []viewToken
 	for {
-		id, _ := scanner.Scan()
+		id, text := scanner.Scan()
 		if id == 0 {
 			return tokens, true
 		}
@@ -47,7 +49,7 @@ func scanViewTokens(ddl string, sqlMode string) ([]viewToken, bool) {
 			return nil, false
 		}
 		start := scanner.PrePos + len(ddl[scanner.PrePos:scanner.Pos]) - len(strings.TrimLeft(ddl[scanner.PrePos:scanner.Pos], " \t\r\n"))
-		tokens = append(tokens, viewToken{id: id, start: start, end: scanner.Pos})
+		tokens = append(tokens, viewToken{id: id, text: text, start: start, end: scanner.Pos})
 	}
 }
 
@@ -81,55 +83,121 @@ func quoteJSONTableIdentifiers(ddl string, sqlMode string) (string, bool) {
 	return out.String(), true
 }
 
-// withoutViewDatabase removes the database qualifier from the view name of a
-// CREATE VIEW statement: CREATE ... VIEW [IF NOT EXISTS] db.name. The caller
-// parses the result to confirm it names the same view without a database.
-func withoutViewDatabase(ddl string, sqlMode string) (string, bool) {
+// withoutDatabase removes each qualifier that names database: db.name
+// becomes name and db.table.column becomes table.column. It counts the
+// qualifiers it removed; a token that only looks like one, such as a table
+// alias spelled like the database, is counted too, so the caller compares the
+// count with the parsed statement.
+func withoutDatabase(ddl, sqlMode, database string, lowerCaseTableNames int64) (string, int, bool) {
 	tokens, ok := scanViewTokens(ddl, sqlMode)
 	if !ok {
-		return ddl, false
+		return ddl, 0, false
 	}
-	i := 0
-	for i < len(tokens) && tokens[i].id != mysql.VIEW {
-		i++
+	var out strings.Builder
+	last, removed := 0, 0
+	for i, token := range tokens {
+		if token.id == mysql.STRING || i+1 == len(tokens) || tokens[i+1].id != '.' || (i > 0 && tokens[i-1].id == '.') ||
+			!sameDatabaseName(token.text, database, lowerCaseTableNames) {
+			continue
+		}
+		out.WriteString(ddl[last:token.start])
+		last = tokens[i+1].end
+		removed++
 	}
-	i++
-	for i < len(tokens) && (tokens[i].id == mysql.IF || tokens[i].id == mysql.NOT || tokens[i].id == mysql.EXISTS) {
-		i++
+	out.WriteString(ddl[last:])
+	return out.String(), removed, true
+}
+
+// databaseQualifiers counts the names in a statement that name database:
+// relations, the view itself, and columns given as db.table.column.
+func databaseQualifiers(value reflect.Value, database string, lowerCaseTableNames int64) int {
+	if !value.IsValid() {
+		return 0
 	}
-	if i+1 >= len(tokens) || tokens[i+1].id != '.' {
-		return ddl, false
+	switch value.Kind() {
+	case reflect.Interface, reflect.Pointer:
+		if value.IsNil() {
+			return 0
+		}
+		if value.CanInterface() {
+			switch node := value.Interface().(type) {
+			case *tree.TableName:
+				if node.ExplicitSchema && sameDatabaseName(string(node.SchemaName), database, lowerCaseTableNames) {
+					return 1 + databaseQualifiers(reflect.ValueOf(node.AtTsExpr), database, lowerCaseTableNames)
+				}
+			case *tree.UnresolvedName:
+				if node.NumParts >= 3 && sameDatabaseName(node.CStrParts[2].Origin(), database, lowerCaseTableNames) {
+					return 1
+				}
+				return 0
+			}
+		}
+		return databaseQualifiers(value.Elem(), database, lowerCaseTableNames)
+	case reflect.Struct:
+		count := 0
+		for i := 0; i < value.NumField(); i++ {
+			if value.Type().Field(i).IsExported() {
+				count += databaseQualifiers(value.Field(i), database, lowerCaseTableNames)
+			}
+		}
+		return count
+	case reflect.Slice, reflect.Array:
+		count := 0
+		for i := 0; i < value.Len(); i++ {
+			count += databaseQualifiers(value.Index(i), database, lowerCaseTableNames)
+		}
+		return count
 	}
-	return ddl[:tokens[i].start] + ddl[tokens[i+1].end:], true
+	return 0
+}
+
+// parseOneView parses a CREATE VIEW statement and passes it to check.
+func parseOneView(ddl string, analysis viewAnalysis, check func(*tree.CreateView) bool) bool {
+	statements, err := mysql.ParseWithSQLMode(context.Background(), ddl, analysis.lowerCaseTableNames, analysis.sqlMode)
+	defer func() {
+		for _, statement := range statements {
+			statement.Free()
+		}
+	}()
+	if err != nil || len(statements) != 1 {
+		return false
+	}
+	created, isView := statements[0].(*tree.CreateView)
+	return isView && check(created)
 }
 
 // sessionViewDDL returns the statement that creates the view in the restore
 // session's database, where a single-database selection puts its tables and
-// graphs: the view's own database name is removed. A view whose unqualified
-// names bind in another database cannot follow, since the restore could only
-// reach that database by its name.
+// graphs. Every name of the view's own database moves with it: unqualified
+// names already bind in the session's database, and the database qualifier is
+// removed from the others, so the view reads the restored objects and not the
+// source database. A view whose unqualified names bind in another database
+// cannot follow, since the restore could only reach that database by its name.
 func sessionViewDDL(view dumpView, analysis viewAnalysis) (string, error) {
 	if analysis.usesDefaultDatabase && !sameDatabaseName(view.defaultDatabase(), view.name.database, analysis.lowerCaseTableNames) {
 		return "", fmt.Errorf("view %s.%s resolves unqualified names in database %s: a selection from one database restores into the session's database, "+
 			"so dump this view with a selection from both databases or with its whole database", view.name.database, view.name.name, view.defaultDatabase())
 	}
-	if !analysis.qualifiedName {
+	database, lower := view.name.database, analysis.lowerCaseTableNames
+	want := 0
+	if !parseOneView(analysis.create, analysis, func(created *tree.CreateView) bool {
+		want = databaseQualifiers(reflect.ValueOf(created), database, lower)
+		return true
+	}) {
+		return "", fmt.Errorf("view %s.%s: cannot parse its definition", database, view.name.name)
+	}
+	if want == 0 {
 		return analysis.create, nil
 	}
-	ddl, ok := withoutViewDatabase(analysis.create, analysis.sqlMode)
-	if ok {
-		statements, err := mysql.ParseWithSQLMode(context.Background(), ddl, analysis.lowerCaseTableNames, analysis.sqlMode)
-		ok = err == nil && len(statements) == 1
-		if ok {
-			created, isView := statements[0].(*tree.CreateView)
-			ok = isView && created.Name != nil && !created.Name.ExplicitSchema
-		}
-		for _, statement := range statements {
-			statement.Free()
-		}
-	}
+	ddl, removed, ok := withoutDatabase(analysis.create, analysis.sqlMode, database, lower)
+	// The removed qualifiers must be exactly the parsed ones, and the
+	// result must name neither the database nor a database for the view.
+	ok = ok && removed == want && parseOneView(ddl, analysis, func(created *tree.CreateView) bool {
+		return created.Name != nil && !created.Name.ExplicitSchema && databaseQualifiers(reflect.ValueOf(created), database, lower) == 0
+	})
 	if !ok {
-		return "", fmt.Errorf("view %s.%s: cannot remove the database from its name", view.name.database, view.name.name)
+		return "", fmt.Errorf("view %s.%s: cannot remove database %s from its names, as a selection from one database restores into the session's database; "+
+			"dump this view with its whole database", database, view.name.name, database)
 	}
 	return ddl, nil
 }

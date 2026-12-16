@@ -49,6 +49,24 @@ func TestShowDumpViewIntoSession(t *testing.T) {
 			want: "CREATE VIEW v AS SELECT id FROM person"},
 		{name: "other_default_qualified_reads", create: "CREATE VIEW src.v AS SELECT id FROM other.person", defaultDatabase: "other",
 			want: "CREATE VIEW v AS SELECT id FROM other.person"},
+		// Names of the view's own database move with it, wherever they are.
+		{name: "self_qualified", create: "CREATE VIEW src.v AS SELECT id FROM src.person", defaultDatabase: "src",
+			want: "CREATE VIEW v AS SELECT id FROM person"},
+		{name: "self_qualified_unqualified_view", create: "CREATE VIEW v AS SELECT id FROM `src` . `person`", defaultDatabase: "src",
+			want: "CREATE VIEW v AS SELECT id FROM  `person`"},
+		{name: "self_qualified_everywhere", defaultDatabase: "src",
+			create: "CREATE VIEW src.v AS WITH c AS (SELECT id FROM src.person) SELECT src.person.id, 'src.person' AS s /* src.person */ FROM src.person " +
+				"JOIN other.t ON src.person.id = other.t.id WHERE src.person.id IN (SELECT id FROM c)",
+			want: "CREATE VIEW v AS WITH c AS (SELECT id FROM person) SELECT person.id, 'src.person' AS s /* src.person */ FROM person " +
+				"JOIN other.t ON person.id = other.t.id WHERE person.id IN (SELECT id FROM c)"},
+		{name: "self_qualified_folded", create: "CREATE VIEW src.v AS SELECT id FROM SRC.person", defaultDatabase: "src", lower: 1,
+			want: "CREATE VIEW v AS SELECT id FROM person"},
+		{name: "self_qualified_case_sensitive", create: "CREATE VIEW src.v AS SELECT id FROM SRC.person", defaultDatabase: "src",
+			want: "CREATE VIEW v AS SELECT id FROM SRC.person"},
+		// An alias spelled like the database qualifies a column; removing it
+		// could bind the column elsewhere.
+		{name: "alias_named_like_database", create: "CREATE VIEW src.v AS SELECT src.id FROM src.person src", defaultDatabase: "src",
+			wantErr: "view src.v: cannot remove database src from its names"},
 		{name: "other_default", create: "CREATE VIEW src.v AS SELECT id FROM person", defaultDatabase: "other",
 			wantErr: "view src.v resolves unqualified names in database other"},
 		{name: "case_sensitive_default", create: "CREATE VIEW src.v AS SELECT id FROM person", defaultDatabase: "SRC",

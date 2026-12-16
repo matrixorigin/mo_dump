@@ -30,8 +30,7 @@ type viewAnalysis struct {
 	advisory            map[viewName]struct{}
 	usesDefaultDatabase bool
 	create              string
-	// The parser environment of create, and whether it names the view's database.
-	qualifiedName       bool
+	// The parser environment of create.
 	sqlMode             string
 	lowerCaseTableNames int64
 }
@@ -65,12 +64,11 @@ func analyzeView(ctx context.Context, database, ddl string, mode viewSQLMode) (v
 		return viewAnalysis{}, fmt.Errorf("expected one CREATE VIEW statement")
 	}
 	var query *tree.Select
-	var name *tree.TableName
 	switch view := statements[0].(type) {
 	case *tree.CreateView:
-		query, name = view.AsSource, view.Name
+		query = view.AsSource
 	case *tree.AlterView:
-		query, name = view.AsSource, view.Name
+		query = view.AsSource
 		// A persisted ALTER source needs CREATE on an empty target. Replace only
 		// the validated statement verb, never reformat literals, names or the query.
 		scanner := mysql.NewScanner(dialect.MYSQL, ddl)
@@ -92,7 +90,7 @@ func analyzeView(ctx context.Context, database, ddl string, mode viewSQLMode) (v
 	}
 	analysis := viewAnalysis{
 		references: collector.refs, usesDefaultDatabase: collector.usesDefaultDatabase, create: ddl,
-		qualifiedName: name != nil && name.ExplicitSchema, sqlMode: sqlMode, lowerCaseTableNames: mode.lowerCaseTableNames,
+		sqlMode: sqlMode, lowerCaseTableNames: mode.lowerCaseTableNames,
 	}
 	// Required expansion finishes first. Optional prerequisites can improve
 	// portability to older eager binders, but never invalidate a lazy view.
