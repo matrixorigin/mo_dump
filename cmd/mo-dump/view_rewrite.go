@@ -237,8 +237,8 @@ func sessionViewDDL(view dumpView, analysis viewAnalysis) (string, error) {
 	// the table, but person may name a CTE of the view, and src.dual names
 	// a table where dual is the virtual row source. Every name must bind
 	// as before, with the session's database in place of the view's own.
-	before, beforeOK := viewBindings(analysis.create, database, analysis)
-	after, afterOK := viewBindings(ddl, database, analysis)
+	before, beforeOK := relationBindings(analysis.create, database, analysis)
+	after, afterOK := relationBindings(ddl, database, analysis)
 	if !beforeOK || !afterOK || !slices.EqualFunc(before, after, func(a, b viewBinding) bool {
 		return a.kind == b.kind && a.cte == b.cte && a.name == b.name && sameDatabaseName(a.database, b.database, lower)
 	}) {
@@ -310,9 +310,9 @@ func strippedColumnTableShadowed(created *tree.CreateView, database string, lowe
 	return false
 }
 
-// viewBindings lists what each relation name of the view binds to when
+// relationBindings lists what each relation name of the view binds to when
 // unqualified names resolve in database.
-func viewBindings(ddl, database string, analysis viewAnalysis) ([]viewBinding, bool) {
+func relationBindings(ddl, database string, analysis viewAnalysis) ([]viewBinding, bool) {
 	var bindings []viewBinding
 	ok := parseOneView(ddl, analysis, func(created *tree.CreateView) bool {
 		collector := viewReferenceCollector{defaultDatabase: database, refs: make(map[viewName]struct{}), bindings: &bindings}
