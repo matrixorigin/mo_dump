@@ -85,16 +85,17 @@ func quoteJSONTableIdentifiers(ddl string, sqlMode string) (string, bool) {
 }
 
 // jsonTableCall reports whether the json_table token at i opens a
-// JSON_TABLE call. Its grammar is JSON_TABLE(expr, path COLUMNS (...)), so a
-// call has COLUMNS directly inside its parentheses. A name followed by a
-// column list, as a view, CTE or derived-table alias, never does.
+// JSON_TABLE call. Its grammar is JSON_TABLE(expr, 'path' COLUMNS (...)), so a
+// call has 'path' COLUMNS ( directly inside its parentheses. A name followed
+// by a column list, as a view, CTE or derived-table alias, never does, even
+// when a column is called columns.
 func jsonTableCall(tokens []viewToken, i int) bool {
 	if i+1 >= len(tokens) || tokens[i+1].id != '(' {
 		return false
 	}
 	depth := 0
-	for _, token := range tokens[i+1:] {
-		switch token.id {
+	for j := i + 1; j < len(tokens); j++ {
+		switch tokens[j].id {
 		case '(':
 			depth++
 		case ')':
@@ -103,7 +104,7 @@ func jsonTableCall(tokens []viewToken, i int) bool {
 				return false
 			}
 		case mysql.COLUMNS:
-			if depth == 1 {
+			if depth == 1 && tokens[j-1].id == mysql.STRING && j+1 < len(tokens) && tokens[j+1].id == '(' {
 				return true
 			}
 		}
@@ -228,7 +229,7 @@ func sessionViewDDL(view dumpView, analysis viewAnalysis) (string, error) {
 			"dump this view with its whole database", database, view.name.name, database)
 	}
 	if !parseOneView(analysis.create, analysis, func(created *tree.CreateView) bool {
-		return !strippedColumnTableShadowed(created, database, lower)
+		return !strippedNameShadowed(created, database, lower)
 	}) {
 		return "", fmt.Errorf("view %s.%s: without database %s, its names would bind other objects, as a selection from one database restores into the session's database; "+
 			"dump this view with its whole database", database, view.name.name, database)
@@ -246,68 +247,6 @@ func sessionViewDDL(view dumpView, analysis viewAnalysis) (string, error) {
 			"dump this view with its whole database", database, view.name.name, database)
 	}
 	return ddl, nil
-}
-
-// strippedColumnTableShadowed reports whether a column given as
-// database.table.column, which loses database, names a table that another
-// relation of the view may also be called: an alias, a CTE, or a table of
-// another database. Without its database the column could bind that one.
-func strippedColumnTableShadowed(created *tree.CreateView, database string, lowerCaseTableNames int64) bool {
-	var tables, others []string
-	var visit func(reflect.Value)
-	visit = func(value reflect.Value) {
-		if !value.IsValid() {
-			return
-		}
-		switch value.Kind() {
-		case reflect.Interface, reflect.Pointer:
-			if value.IsNil() {
-				return
-			}
-			if value.CanInterface() {
-				switch node := value.Interface().(type) {
-				case *tree.UnresolvedName:
-					if node.NumParts >= 3 && sameDatabaseName(node.CStrParts[2].Origin(), database, lowerCaseTableNames) {
-						tables = append(tables, node.CStrParts[1].Origin())
-					}
-					return
-				case *tree.TableName:
-					if node.ExplicitSchema && !sameDatabaseName(string(node.SchemaName), database, lowerCaseTableNames) {
-						others = append(others, string(node.ObjectName))
-					}
-				case *tree.AliasClause:
-					others = append(others, string(node.Alias))
-				}
-			}
-			visit(value.Elem())
-		case reflect.Struct:
-			if value.CanInterface() {
-				if alias, ok := value.Interface().(tree.AliasClause); ok {
-					others = append(others, string(alias.Alias))
-				}
-			}
-			for i := 0; i < value.NumField(); i++ {
-				if value.Type().Field(i).IsExported() {
-					visit(value.Field(i))
-				}
-			}
-		case reflect.Slice, reflect.Array:
-			for i := 0; i < value.Len(); i++ {
-				visit(value.Index(i))
-			}
-		}
-	}
-	visit(reflect.ValueOf(created.AsSource))
-	for _, table := range tables {
-		for _, other := range others {
-			// Compared without case: a name that may bind elsewhere under
-			// any setting refuses the rewrite.
-			if strings.EqualFold(table, other) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // relationBindings lists what each relation name of the view binds to when

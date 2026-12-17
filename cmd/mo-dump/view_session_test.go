@@ -85,6 +85,31 @@ func TestShowDumpViewIntoSession(t *testing.T) {
 			wantErr: "view src.v: without database src, its names would bind other objects"},
 		{name: "column_table_cte", create: "CREATE VIEW src.v AS WITH person AS (SELECT 1 AS id) SELECT src.person.id FROM src.person p, person", defaultDatabase: "src",
 			wantErr: "view src.v: without database src, its names would bind other objects"},
+		// The current CTE scope rules read the outer x where the old ones,
+		// with x masked by the later inner declaration, read the table.
+		{name: "cte_masked_named_like_table", defaultDatabase: "src",
+			create: "CREATE VIEW src.v AS WITH x AS (SELECT 42 AS id) SELECT w.id FROM " +
+				"(WITH y AS (SELECT id FROM src.x), x AS (SELECT 2 AS id) SELECT id FROM y) AS w",
+			wantErr: "view src.v: without database src, its names would bind other objects"},
+		// A relation in scope of the column: its own block, the ORDER BY of
+		// that block, or a block that encloses it.
+		{name: "column_table_order_by", defaultDatabase: "src",
+			create:  "CREATE VIEW src.v AS SELECT other.person.id FROM src.person JOIN other.person USING (id) ORDER BY src.person.id",
+			wantErr: "view src.v: without database src, its names would bind other objects"},
+		{name: "column_table_alias_of_correlated_block", defaultDatabase: "src",
+			create:  "CREATE VIEW src.v AS SELECT 1 FROM src.person WHERE EXISTS (SELECT src.person.id FROM other.t AS person)",
+			wantErr: "view src.v: without database src, its names would bind other objects"},
+		// A relation of a nested block cannot bind a column of the block
+		// that encloses it.
+		{name: "column_table_alias_in_subquery", defaultDatabase: "src",
+			create: "CREATE VIEW src.v AS SELECT src.person.id FROM src.person WHERE EXISTS (SELECT 1 FROM src.address AS person)",
+			want:   "CREATE VIEW v AS SELECT person.id FROM person WHERE EXISTS (SELECT 1 FROM address AS person)"},
+		{name: "column_table_after_alias_in_subquery", defaultDatabase: "src",
+			create: "CREATE VIEW src.v AS SELECT 1 FROM src.person WHERE EXISTS (SELECT 1 FROM src.address AS person) AND src.person.id > 0",
+			want:   "CREATE VIEW v AS SELECT 1 FROM person WHERE EXISTS (SELECT 1 FROM address AS person) AND person.id > 0"},
+		{name: "column_table_alias_in_derived_table", defaultDatabase: "src",
+			create: "CREATE VIEW src.v AS SELECT src.person.id FROM src.person JOIN (SELECT id FROM other.t AS person) AS d ON src.person.id = d.id",
+			want:   "CREATE VIEW v AS SELECT person.id FROM person JOIN (SELECT id FROM other.t AS person) AS d ON person.id = d.id"},
 		{name: "cte_named_otherwise", create: "CREATE VIEW src.v AS WITH c AS (SELECT 42 AS id) SELECT c.id FROM src.person, c", defaultDatabase: "src",
 			want: "CREATE VIEW v AS WITH c AS (SELECT 42 AS id) SELECT c.id FROM person, c"},
 		{name: "other_default", create: "CREATE VIEW src.v AS SELECT id FROM person", defaultDatabase: "other",
@@ -190,6 +215,12 @@ func TestViewLegacyJSONTableIdentifier(t *testing.T) {
 			want: "CREATE VIEW v AS WITH `json_table` (a) AS (SELECT 1) SELECT a FROM `json_table`"},
 		{name: "derived_alias_column_list", create: "CREATE VIEW v AS SELECT a FROM (SELECT 1) AS json_table (a)",
 			want: "CREATE VIEW v AS SELECT a FROM (SELECT 1) AS `json_table` (a)"},
+		// A column called columns is a name in a column list too: a call
+		// has a path string before COLUMNS and its column list after.
+		{name: "view_name_column_named_columns", create: "CREATE VIEW json_table (columns) AS SELECT 1",
+			want: "CREATE VIEW `json_table` (columns) AS SELECT 1"},
+		{name: "cte_name_columns_named_columns", create: "CREATE VIEW v AS WITH json_table (a, columns) AS (SELECT 1, 2) SELECT columns FROM json_table",
+			want: "CREATE VIEW v AS WITH `json_table` (a, columns) AS (SELECT 1, 2) SELECT columns FROM `json_table`"},
 		{name: "view_name_and_call", create: "CREATE VIEW json_table (x) AS SELECT j.x FROM JSON_TABLE('[1]', '$[*]' COLUMNS (x INT PATH '$')) AS j",
 			want: "CREATE VIEW `json_table` (x) AS SELECT j.x FROM JSON_TABLE('[1]', '$[*]' COLUMNS (x INT PATH '$')) AS j"},
 	} {
