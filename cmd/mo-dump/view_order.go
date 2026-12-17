@@ -45,6 +45,8 @@ func getViewCatalogMode(ctx context.Context) (viewSQLMode, error) {
 }
 
 type viewCTE struct {
+	// id numbers the declarations of one walk in the order they are met.
+	id        int
 	statement tree.Statement
 	scope     *viewCTEScope
 	name      string
@@ -99,6 +101,26 @@ type viewReferenceCollector struct {
 	refs                map[viewName]struct{}
 	usesDefaultDatabase bool
 	pending             []*viewCTE
+	// bindings, when not nil, records what each relation name binds to, in
+	// walk order.
+	bindings *[]viewBinding
+}
+
+// viewBinding is what one relation name of a view binds to: a catalog
+// relation, a historical read of one, a graph, a CTE declaration or DUAL.
+type viewBinding struct {
+	kind     string
+	database string
+	name     string
+	cte      int
+}
+
+func (c *viewReferenceCollector) bind(binding viewBinding) {
+	if c.bindings != nil {
+		// The parser reuses its buffers once the statement is freed.
+		binding.database, binding.name = strings.Clone(binding.database), strings.Clone(binding.name)
+		*c.bindings = append(*c.bindings, binding)
+	}
 }
 
 // Walk the complete AST, not token spellings. Only TableName is a relation;
@@ -138,6 +160,7 @@ func (c *viewReferenceCollector) walk(value reflect.Value, scope *viewCTEScope) 
 			if node.Graph != nil && !node.Graph.Empty() {
 				c.usesDefaultDatabase = true
 				c.refs[viewName{strings.Clone(c.defaultDatabase), strings.Clone(node.Graph.Compare())}] = struct{}{}
+				c.bind(viewBinding{kind: "graph", database: c.defaultDatabase, name: node.Graph.Compare()})
 			}
 			return c.children(value, scope)
 		case *tree.TableName:
@@ -148,6 +171,7 @@ func (c *viewReferenceCollector) walk(value reflect.Value, scope *viewCTEScope) 
 			// Like the server binder, unqualified DUAL is a virtual row
 			// source even when a same-named persistent relation exists.
 			if !node.ExplicitSchema && name == "dual" {
+				c.bind(viewBinding{kind: "dual"})
 				return nil
 			}
 			if !node.ExplicitSchema {
@@ -158,6 +182,7 @@ func (c *viewReferenceCollector) walk(value reflect.Value, scope *viewCTEScope) 
 					if binding.statement == nil {
 						return fmt.Errorf("empty CTE definition: %s", name)
 					}
+					c.bind(viewBinding{kind: "cte", cte: binding.id})
 					if !binding.visiting && !binding.done {
 						binding.visiting = true
 						err := c.cteReferences(binding)
@@ -179,12 +204,14 @@ func (c *viewReferenceCollector) walk(value reflect.Value, scope *viewCTEScope) 
 			if node.AtTsExpr != nil {
 				// DUAL/CTE binding above ignores qualifiers. Only a catalog
 				// historical relation excludes the current-object edge.
+				c.bind(viewBinding{kind: "historical", database: database, name: name})
 				return c.walk(reflect.ValueOf(node.AtTsExpr), scope)
 			}
 			if name != "" {
 				// Token names were normalized by the saved parser context;
 				// the default database is already bound, not a token to fold.
 				c.refs[viewName{strings.Clone(database), strings.Clone(name)}] = struct{}{}
+				c.bind(viewBinding{kind: "relation", database: database, name: name})
 			}
 			return nil
 		}
@@ -290,7 +317,7 @@ func (c *viewReferenceCollector) viewScopeForWith(query *tree.Select, scope *vie
 		declaration := &viewCTEScope{parent: scope.parent, bindings: bindings, active: scope.active}
 		name := string(cte.Name.Alias)
 		bindings[name] = &viewCTE{
-			statement: cte.Stmt, scope: declaration, name: name,
+			id: len(c.pending), statement: cte.Stmt, scope: declaration, name: name,
 			positions: positions, ordinal: i, recursive: query.With.IsRecursive,
 		}
 		c.pending = append(c.pending, bindings[name])

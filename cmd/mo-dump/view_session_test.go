@@ -67,6 +67,26 @@ func TestShowDumpViewIntoSession(t *testing.T) {
 		// could bind the column elsewhere.
 		{name: "alias_named_like_database", create: "CREATE VIEW src.v AS SELECT src.id FROM src.person src", defaultDatabase: "src",
 			wantErr: "view src.v: cannot remove database src from its names"},
+		// Without the qualifier a name must still bind the same object: a
+		// CTE or DUAL spelled like the table would take its place.
+		{name: "cte_named_like_table", create: "CREATE VIEW src.v AS WITH person AS (SELECT 42 AS id) SELECT id FROM src.person", defaultDatabase: "src",
+			wantErr: "view src.v: without database src, its names would bind other objects"},
+		{name: "cte_in_subquery_named_like_table", defaultDatabase: "src",
+			create:  "CREATE VIEW src.v AS SELECT p.id FROM src.person p JOIN (WITH person AS (SELECT 1 AS id) SELECT id FROM src.person) x ON p.id = x.id",
+			wantErr: "view src.v: without database src, its names would bind other objects"},
+		{name: "dual_table", create: "CREATE VIEW src.v AS SELECT 1 FROM src.`dual`", defaultDatabase: "src",
+			wantErr: "view src.v: without database src, its names would bind other objects"},
+		// A column given as src.person.id becomes person.id, which another
+		// relation called person could bind.
+		{name: "column_table_of_other_database", defaultDatabase: "src",
+			create:  "CREATE VIEW src.v AS SELECT src.person.id FROM src.person JOIN other.person ON src.person.id = other.person.id",
+			wantErr: "view src.v: without database src, its names would bind other objects"},
+		{name: "column_table_alias", create: "CREATE VIEW src.v AS SELECT src.person.id FROM src.person, other.t AS person", defaultDatabase: "src",
+			wantErr: "view src.v: without database src, its names would bind other objects"},
+		{name: "column_table_cte", create: "CREATE VIEW src.v AS WITH person AS (SELECT 1 AS id) SELECT src.person.id FROM src.person p, person", defaultDatabase: "src",
+			wantErr: "view src.v: without database src, its names would bind other objects"},
+		{name: "cte_named_otherwise", create: "CREATE VIEW src.v AS WITH c AS (SELECT 42 AS id) SELECT c.id FROM src.person, c", defaultDatabase: "src",
+			want: "CREATE VIEW v AS WITH c AS (SELECT 42 AS id) SELECT c.id FROM person, c"},
 		{name: "other_default", create: "CREATE VIEW src.v AS SELECT id FROM person", defaultDatabase: "other",
 			wantErr: "view src.v resolves unqualified names in database other"},
 		{name: "case_sensitive_default", create: "CREATE VIEW src.v AS SELECT id FROM person", defaultDatabase: "SRC",
@@ -158,6 +178,20 @@ func TestViewLegacyJSONTableIdentifier(t *testing.T) {
 		{name: "with_call", create: "CREATE VIEW v AS SELECT j.x FROM json_table AS s, JSON_TABLE(s.doc, '$[*]' COLUMNS (x INT PATH '$')) AS j",
 			want: "CREATE VIEW v AS SELECT j.x FROM `json_table` AS s, JSON_TABLE(s.doc, '$[*]' COLUMNS (x INT PATH '$')) AS j",
 			refs: []viewName{{"db", "json_table"}}},
+		// The view's own name is followed by its column list, not a call.
+		{name: "view_name_column_list", create: "CREATE VIEW json_table (id) AS SELECT 1",
+			want: "CREATE VIEW `json_table` (id) AS SELECT 1"},
+		// After a qualifier the word is a name to the current parser too.
+		{name: "qualified_view_name_column_list", create: "CREATE VIEW db.json_table (id) AS SELECT 1",
+			want: "CREATE VIEW db.json_table (id) AS SELECT 1"},
+		{name: "view_name_if_not_exists", create: "CREATE VIEW IF NOT EXISTS json_table (id) AS SELECT 1",
+			want: "CREATE VIEW IF NOT EXISTS `json_table` (id) AS SELECT 1"},
+		{name: "cte_name_column_list", create: "CREATE VIEW v AS WITH json_table (a) AS (SELECT 1) SELECT a FROM json_table",
+			want: "CREATE VIEW v AS WITH `json_table` (a) AS (SELECT 1) SELECT a FROM `json_table`"},
+		{name: "derived_alias_column_list", create: "CREATE VIEW v AS SELECT a FROM (SELECT 1) AS json_table (a)",
+			want: "CREATE VIEW v AS SELECT a FROM (SELECT 1) AS `json_table` (a)"},
+		{name: "view_name_and_call", create: "CREATE VIEW json_table (x) AS SELECT j.x FROM JSON_TABLE('[1]', '$[*]' COLUMNS (x INT PATH '$')) AS j",
+			want: "CREATE VIEW `json_table` (x) AS SELECT j.x FROM JSON_TABLE('[1]', '$[*]' COLUMNS (x INT PATH '$')) AS j"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			analysis, err := analyzeDumpView(context.Background(),
