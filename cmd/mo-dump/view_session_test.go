@@ -32,8 +32,10 @@ import (
 func TestShowDumpViewIntoSession(t *testing.T) {
 	for _, tt := range []struct {
 		name, create, defaultDatabase string
-		lower                         int64
-		want, wantErr                 string
+		// database holds the view; src when empty.
+		database      string
+		lower         int64
+		want, wantErr string
 	}{
 		{name: "unqualified", create: "CREATE VIEW v AS SELECT id FROM person", defaultDatabase: "src",
 			want: "CREATE VIEW v AS SELECT id FROM person"},
@@ -61,6 +63,13 @@ func TestShowDumpViewIntoSession(t *testing.T) {
 				"JOIN other.t ON person.id = other.t.id WHERE person.id IN (SELECT id FROM c)"},
 		{name: "self_qualified_folded", create: "CREATE VIEW src.v AS SELECT id FROM SRC.person", defaultDatabase: "src", lower: 1,
 			want: "CREATE VIEW v AS SELECT id FROM person"},
+		// The server folds names with strings.ToLower and compares them
+		// exactly: σ and ς are distinct databases, though Unicode case
+		// folding equates them.
+		{name: "self_qualified_unicode_folded", database: "σ", create: "CREATE VIEW `σ`.v AS SELECT id FROM `Σ`.t", defaultDatabase: "σ", lower: 1,
+			want: "CREATE VIEW v AS SELECT id FROM t"},
+		{name: "other_database_unicode_fold_only", database: "ς", create: "CREATE VIEW `ς`.v AS SELECT id FROM `σ`.t", defaultDatabase: "ς", lower: 1,
+			want: "CREATE VIEW v AS SELECT id FROM `σ`.t"},
 		{name: "self_qualified_case_sensitive", create: "CREATE VIEW src.v AS SELECT id FROM SRC.person", defaultDatabase: "src",
 			want: "CREATE VIEW v AS SELECT id FROM SRC.person"},
 		// An alias spelled like the database qualifies a column; removing it
@@ -113,6 +122,24 @@ func TestShowDumpViewIntoSession(t *testing.T) {
 		{name: "column_table_alias_in_derived_table", defaultDatabase: "src",
 			create: "CREATE VIEW src.v AS SELECT src.person.id FROM src.person JOIN (SELECT id FROM other.t AS person) AS d ON src.person.id = d.id",
 			want:   "CREATE VIEW v AS SELECT person.id FROM person JOIN (SELECT id FROM other.t AS person) AS d ON person.id = d.id"},
+		// A CTE in a nested block is out of scope of the outer names.
+		{name: "cte_in_subquery_named_like_column_table", defaultDatabase: "src",
+			create: "CREATE VIEW src.v AS SELECT src.person.id FROM src.person WHERE EXISTS (WITH person AS (SELECT 1 AS id) SELECT id FROM person)",
+			want:   "CREATE VIEW v AS SELECT person.id FROM person WHERE EXISTS (WITH person AS (SELECT 1 AS id) SELECT id FROM person)"},
+		{name: "cte_in_derived_table_named_like_relation", defaultDatabase: "src",
+			create: "CREATE VIEW src.v AS SELECT d.id FROM src.x, (WITH x AS (SELECT 1 AS id) SELECT id FROM x) AS d",
+			want:   "CREATE VIEW v AS SELECT d.id FROM x, (WITH x AS (SELECT 1 AS id) SELECT id FROM x) AS d"},
+		// A correlated column in the CTE's block would bind the CTE.
+		{name: "cte_in_scope_of_correlated_column", defaultDatabase: "src",
+			create:  "CREATE VIEW src.v AS SELECT 1 FROM src.person WHERE EXISTS (WITH person AS (SELECT 1 AS id) SELECT 1 FROM person AS p WHERE p.id = src.person.id)",
+			wantErr: "view src.v: without database src, its names would bind other objects"},
+		// The branches of a set operation are bound apart.
+		{name: "column_table_alias_in_other_union_branch", defaultDatabase: "src",
+			create: "CREATE VIEW src.v AS SELECT src.person.id FROM src.person UNION ALL SELECT person.id FROM other.t AS person",
+			want:   "CREATE VIEW v AS SELECT person.id FROM person UNION ALL SELECT person.id FROM other.t AS person"},
+		{name: "column_table_alias_in_same_union_branch", defaultDatabase: "src",
+			create:  "CREATE VIEW src.v AS SELECT 1 UNION ALL SELECT src.person.id FROM src.person, other.t AS person",
+			wantErr: "view src.v: without database src, its names would bind other objects"},
 		{name: "cte_named_otherwise", create: "CREATE VIEW src.v AS WITH c AS (SELECT 42 AS id) SELECT c.id FROM src.person, c", defaultDatabase: "src",
 			want: "CREATE VIEW v AS WITH c AS (SELECT 42 AS id) SELECT c.id FROM person, c"},
 		{name: "other_default", create: "CREATE VIEW src.v AS SELECT id FROM person", defaultDatabase: "other",
@@ -122,8 +149,12 @@ func TestShowDumpViewIntoSession(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			lower := tt.lower
+			database := tt.database
+			if database == "" {
+				database = "src"
+			}
 			view := dumpView{
-				name: viewName{"src", "v"}, create: tt.create, intoSession: true,
+				name: viewName{database, "v"}, create: tt.create, intoSession: true,
 				definition: &viewDefinition{Stmt: tt.create, DefaultDatabase: tt.defaultDatabase, LowerCaseTableNames: &lower},
 			}
 			var buf bytes.Buffer

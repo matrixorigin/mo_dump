@@ -263,5 +263,8 @@ func relationBindings(ddl, database string, analysis viewAnalysis) ([]viewBindin
 // sameDatabaseName compares a persisted default database with the catalog
 // name under the view's lower_case_table_names, which may fold its spelling.
 func sameDatabaseName(a, b string, lowerCaseTableNames int64) bool {
-	return a == b || (lowerCaseTableNames != 0 && strings.EqualFold(a, b))
+	// The server's own folding: its catalog compares the folded names
+	// exactly, so names that only Unicode case folding equates, such as ς
+	// and σ, stay distinct.
+	return a == b || (lowerCaseTableNames != 0 && tree.NewCStr(a, lowerCaseTableNames).Compare() == tree.NewCStr(b, lowerCaseTableNames).Compare())
 }
