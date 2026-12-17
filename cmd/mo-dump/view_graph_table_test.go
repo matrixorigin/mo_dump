@@ -57,6 +57,21 @@ func TestViewReferencesGraphTable(t *testing.T) {
 	}
 }
 
+// A nested WITH may declare the name of the CTE whose body holds it; the
+// inner name is that declaration, not a reference to the outer CTE.
+func TestViewNestedSameNamedCTE(t *testing.T) {
+	analyze := func(query string) (viewAnalysis, error) {
+		return analyzeDumpView(context.Background(),
+			dumpView{name: viewName{"db", "result"}, create: "CREATE VIEW result AS " + query}, viewSQLMode{lowerCaseTableNames: 1})
+	}
+	analysis, err := analyze("WITH c AS (WITH c AS (SELECT 1 AS x) SELECT x FROM c) SELECT c.x FROM c " +
+		"JOIN GRAPH_TABLE(g MATCH (p IS person) COLUMNS (p.id AS id)) AS gt ON true")
+	require.NoError(t, err)
+	require.Equal(t, map[viewName]struct{}{{"db", "g"}: {}}, analysis.references)
+	_, err = analyze("WITH c AS (SELECT x FROM (SELECT x FROM c) AS d) SELECT x FROM c")
+	require.ErrorContains(t, err, "nonrecursive CTE c references itself")
+}
+
 // Without a default database the graph cannot be bound at restore, the same
 // as an unqualified table.
 func TestGraphTableViewNeedsDefaultDatabase(t *testing.T) {

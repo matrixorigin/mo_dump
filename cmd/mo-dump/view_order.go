@@ -175,10 +175,13 @@ func (c *viewReferenceCollector) walk(value reflect.Value, scope *viewCTEScope) 
 				return nil
 			}
 			if !node.ExplicitSchema {
-				if scope != nil && scope.active != nil && !scope.active.recursive && scope.active.name == name {
+				binding := scope.lookup(name)
+				// A nested WITH may declare the name again: only the
+				// declaration being bound is a reference to itself.
+				if binding != nil && binding == scope.active && !binding.recursive {
 					return fmt.Errorf("nonrecursive CTE %s references itself", name)
 				}
-				if binding := scope.lookup(name); binding != nil {
+				if binding != nil {
 					if binding.statement == nil {
 						return fmt.Errorf("empty CTE definition: %s", name)
 					}

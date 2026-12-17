@@ -116,7 +116,8 @@ func jsonTableCall(tokens []viewToken, i int) bool {
 // becomes name and db.table.column becomes table.column. It counts the
 // qualifiers it removed; a token that only looks like one, such as a table
 // alias spelled like the database, is counted too, so the caller compares the
-// count with the parsed statement.
+// count with the parsed statement. A keyword is a name after a qualifier, but
+// may not be one without it, as json_table: the name left first is quoted.
 func withoutDatabase(ddl, sqlMode, database string, lowerCaseTableNames int64) (string, int, bool) {
 	tokens, ok := scanViewTokens(ddl, sqlMode)
 	if !ok {
@@ -125,12 +126,17 @@ func withoutDatabase(ddl, sqlMode, database string, lowerCaseTableNames int64) (
 	var out strings.Builder
 	last, removed := 0, 0
 	for i, token := range tokens {
-		if token.id == mysql.STRING || i+1 == len(tokens) || tokens[i+1].id != '.' || (i > 0 && tokens[i-1].id == '.') ||
+		if token.id == mysql.STRING || i+2 >= len(tokens) || tokens[i+1].id != '.' || (i > 0 && tokens[i-1].id == '.') ||
 			!sameDatabaseName(token.text, database, lowerCaseTableNames) {
 			continue
 		}
 		out.WriteString(ddl[last:token.start])
 		last = tokens[i+1].end
+		if name := tokens[i+2]; name.id != mysql.ID && name.id != mysql.QUOTE_ID {
+			out.WriteString(ddl[last:name.start])
+			out.WriteString(quoteIdentifier(ddl[name.start:name.end]))
+			last = name.end
+		}
 		removed++
 	}
 	out.WriteString(ddl[last:])
@@ -246,6 +252,12 @@ func sessionViewDDL(view dumpView, analysis viewAnalysis) (string, error) {
 		return "", fmt.Errorf("view %s.%s: without database %s, its names would bind other objects, as a selection from one database restores into the session's database; "+
 			"dump this view with its whole database", database, view.name.name, database)
 	}
+	if !parseOneView(analysis.create, analysis, func(created *tree.CreateView) bool {
+		return !expressionNamesChange(created, database, lower)
+	}) {
+		return "", fmt.Errorf("view %s.%s: without database %s, a column named after its expression would be renamed, as a selection from one database restores into the session's database; "+
+			"give the column an alias, or dump this view with its whole database", database, view.name.name, database)
+	}
 	return ddl, nil
 }
 
@@ -258,6 +270,63 @@ func relationBindings(ddl, database string, analysis viewAnalysis) ([]viewBindin
 		return collector.walk(reflect.ValueOf(created.AsSource), nil) == nil
 	})
 	return bindings, ok
+}
+
+// expressionNamesChange reports whether a column that its readers may name
+// is named after an expression that holds a database qualifier. A select item
+// without an alias, other than a column or a star, is named after its
+// expression as written: src.person.id + 1 would become person.id + 1. Its
+// readers see the names of the view's columns, unless the view lists them,
+// and of the columns of derived tables and CTEs, which name a set operation
+// after its first query; the names of other subqueries are not seen.
+func expressionNamesChange(created *tree.CreateView, database string, lowerCaseTableNames int64) bool {
+	var visit func(value reflect.Value, seen bool) bool
+	visit = func(value reflect.Value, seen bool) bool {
+		if !value.IsValid() {
+			return false
+		}
+		switch value.Kind() {
+		case reflect.Interface, reflect.Pointer:
+			if value.IsNil() {
+				return false
+			}
+			switch node := interfaceOf(value).(type) {
+			case *tree.Subquery:
+				return visit(reflect.ValueOf(node.Select), false)
+			case *tree.AliasedTableExpr:
+				// A query in the FROM clause is a derived table.
+				return visit(reflect.ValueOf(node.Expr), true)
+			case *tree.CTE:
+				return visit(reflect.ValueOf(node.Stmt), true)
+			case *tree.UnionClause:
+				// A set operation is named after its first query.
+				return visit(reflect.ValueOf(node.Left), seen) || visit(reflect.ValueOf(node.Right), false)
+			}
+			return visit(value.Elem(), seen)
+		case reflect.Struct:
+			// A query's select items are values, not pointers.
+			if item, ok := interfaceOf(value).(tree.SelectExpr); ok {
+				if _, column := item.Expr.(*tree.UnresolvedName); seen && !column && (item.As == nil || item.As.Empty()) &&
+					databaseQualifiers(reflect.ValueOf(item.Expr), database, lowerCaseTableNames) > 0 {
+					return true
+				}
+				return visit(reflect.ValueOf(item.Expr), false)
+			}
+			for i := 0; i < value.NumField(); i++ {
+				if value.Type().Field(i).IsExported() && visit(value.Field(i), seen) {
+					return true
+				}
+			}
+		case reflect.Slice, reflect.Array:
+			for i := 0; i < value.Len(); i++ {
+				if visit(value.Index(i), seen) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return visit(reflect.ValueOf(created.AsSource), len(created.ColNames) == 0)
 }
 
 // sameDatabaseName compares a persisted default database with the catalog
