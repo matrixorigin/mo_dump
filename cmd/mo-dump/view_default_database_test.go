@@ -96,6 +96,8 @@ func TestViewEmptyDefaultLookupBoundary(t *testing.T) {
 		{"CTE only", "WITH c AS (SELECT 7 AS x) SELECT x FROM c", false},
 		{"qualified", "SELECT x FROM source.target", false},
 		{"unused CTE", "WITH c AS (SELECT x FROM target) SELECT 7 AS x", false},
+		// The old rules discard the wrapper; the current ones read target in
+		// it, so recreating this unmarked view would change it.
 		{"discarded CTE wrapper", "WITH c AS ((SELECT 7 AS x) ORDER BY (SELECT x FROM target)) SELECT x FROM c", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -104,7 +106,10 @@ func TestViewEmptyDefaultLookupBoundary(t *testing.T) {
 			err := showDumpView(sinkOver(os.Stdout), view, viewSQLMode{lowerCaseTableNames: 1})
 			text, readErr := os.ReadFile(output.Name())
 			require.NoError(t, readErr)
-			if tc.needsLookup {
+			if tc.name == "discarded CTE wrapper" {
+				require.ErrorContains(t, err, "recreating it at restore would change its results (the old rules drop the clauses around the parenthesized body of CTE c)")
+				require.Empty(t, text)
+			} else if tc.needsLookup {
 				require.ErrorContains(t, err, "analyze view owned.v: empty default database")
 				require.Empty(t, text)
 			} else {
