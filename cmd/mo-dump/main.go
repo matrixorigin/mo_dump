@@ -312,17 +312,30 @@ func (opt *Options) dumpData(ctx context.Context, out *dumpSink) error {
 	// variable names are case-insensitive.
 	out.printf("SET @MODUMP_SCRIPT_SAVED_SQL_MODE=@@SESSION.sql_mode;\nSET SESSION sql_mode=(SELECT TRIM(BOTH ',' FROM REPLACE(CONCAT(',',@@session.sql_mode,','),',NO_BACKSLASH_ESCAPES,',',')));\n\n\n")
 
+	// Resolve every database before writing any of them: how selected objects
+	// restore depends on how many distinct databases there are, and a
+	// database named twice is dumped once.
+	dbStructs := make([]Db, 0, len(opt.dbs))
+	seen := make(map[string]bool, len(opt.dbs))
 	for _, db := range opt.dbs {
 		var dbStruct Db
 		dbStruct, err = getDatabaseType(ctx, db, opt.sysAccount)
 		if err != nil {
 			return err
 		}
-
+		if !seen[dbStruct.Name] {
+			seen[dbStruct.Name] = true
+			dbStructs = append(dbStructs, dbStruct)
+		}
+	}
+	// A selection from one database is written without database names and
+	// restores into the session's database; views follow it there.
+	intoSession := !opt.emptyTables && len(dbStructs) == 1
+	for _, dbStruct := range dbStructs {
 		if dbStruct.DBType == catalog.SystemDBTypeSubscription && len(opt.confirmedPermanentTables) > 0 {
 			return moerr.NewInvalidInputf(ctx, "-confirm-permanent-table cannot validate subscription database %q", dbStruct.Name)
 		}
-		db = dbStruct.Name // Catalog identity, not the requested spelling.
+		db := dbStruct.Name // Catalog identity, not the requested spelling.
 		if opt.emptyTables {
 			opt.tables = nil
 		}
@@ -337,6 +350,12 @@ func (opt *Options) dumpData(ctx context.Context, out *dumpSink) error {
 			}
 			out.printf("DROP DATABASE IF EXISTS %s;\n", quoteIdentifier(db))
 			out.printf("%s ;\n", createDb)
+			out.printf("USE %s;\n\n\n", quoteIdentifier(db))
+		} else if !intoSession {
+			// Selected objects are written without their database. With
+			// several databases each one needs its own context: without it, a
+			// same-named object of the next database would drop and replace
+			// the one just restored.
 			out.printf("USE %s;\n\n\n", quoteIdentifier(db))
 		}
 
@@ -365,6 +384,7 @@ func (opt *Options) dumpData(ctx context.Context, out *dumpSink) error {
 				if err != nil {
 					return err
 				}
+				view.intoSession = intoSession
 				views = append(views, view)
 				createTable[i] = view.create
 			case catalog.SystemSequenceRel:
@@ -380,14 +400,25 @@ func (opt *Options) dumpData(ctx context.Context, out *dumpSink) error {
 					return err
 				}
 				stateSQL[i] = state
+			case catalog.SystemGraphRel:
+				createTable[i], err = getCreatePropertyGraph(db, tbl.Name)
+				if err != nil {
+					return err
+				}
 			default:
 				err = moerr.NewNotSupported(ctx, fmt.Sprintf("table: %s table type: %s", tbl.Name, tbl.Kind))
 				return err
 			}
 		}
+		var invalidGraphs map[string]bool
+		invalidGraphs, err = invalidPropertyGraphs(ctx, db, opt.tables)
+		if err != nil {
+			return err
+		}
 		// Sequences must be created before the tables whose DEFAULT nextval
-		// references them; views are collected and emitted after everything
-		// they can select from.
+		// references them, and property graphs after the tables they declare;
+		// views are collected and emitted after everything they can select
+		// from.
 		reorderDumpObjects(createTable, opt.tables, stateSQL)
 		bufPool := &sync.Pool{
 			New: func() any {
@@ -425,6 +456,14 @@ func (opt *Options) dumpData(ctx context.Context, out *dumpSink) error {
 				// comment at all, and the CREATE TABLE text is the same SQL the
 				// server accepted.
 				out.printf("DROP TABLE IF EXISTS %s;\n", quoteIdentifier(tbl.Name))
+				showCreateTable(out, create, true)
+			case catalog.SystemGraphRel:
+				// A graph has no data. Like a table's DROP above, this never
+				// removes a same-named table or view: the server ignores one.
+				out.printf("DROP PROPERTY GRAPH IF EXISTS %s;\n", quoteIdentifier(tbl.Name))
+				if invalidGraphs[tbl.Name] {
+					out.printf("-- This property graph was INVALID when dumped: creating it needs the tables and columns it declares.\n")
+				}
 				showCreateTable(out, create, true)
 			case catalog.SystemViewRel:
 				// The definition and its creation mode were captured together above.
@@ -467,25 +506,31 @@ func (opt *Options) dumpData(ctx context.Context, out *dumpSink) error {
 
 // reorderDumpObjects stably partitions one database's objects for restore:
 // sequences first — a table DEFAULT nextval requires the sequence to exist at
-// create time — while every other entry keeps its registry order; collected
-// views produce no per-object output in this loop and are emitted globally
-// after all selected databases. The parallel slices are reordered in place.
+// create time — and property graphs last, because creating a graph checks
+// the tables it declares; every other entry keeps its registry order.
+// Collected views produce no per-object output in this loop and are emitted
+// globally after all selected databases. The parallel slices are reordered in
+// place.
 func reorderDumpObjects(createTable []string, tables Tables, stateSQL []string) {
 	n := len(tables)
-	counts := [2]int{}
+	counts := [3]int{}
 	ranks := make([]int, n)
 	for i, tbl := range tables {
 		r := 1
-		if tbl.Kind == catalog.SystemSequenceRel {
+		switch tbl.Kind {
+		case catalog.SystemSequenceRel:
 			r = 0
+		case catalog.SystemGraphRel:
+			r = 2
 		}
 		ranks[i] = r
 		counts[r]++
 	}
-	starts := [2]int{}
+	starts := [3]int{}
 	// starts[r] is the write cursor for partition r: sequences write from 0,
-	// every other entry from counts[0]. next walks them in one stable pass.
-	for r := 1; r < 2; r++ {
+	// tables and views from counts[0], graphs after both. next walks them in
+	// one stable pass.
+	for r := 1; r < 3; r++ {
 		starts[r] = starts[r-1] + counts[r-1]
 	}
 	next := starts
@@ -790,6 +835,76 @@ func getCreateTable(db, tbl string) (string, error) {
 	if !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(create)), "CREATE ") {
 		return "", moerr.NewInternalErrorNoCtxf(
 			"invalid SHOW CREATE TABLE output for table `%s`.`%s`: missing CREATE statement head, got: %.80q", db, tbl, create)
+	}
+	return create, nil
+}
+
+// warnings receives notes about objects that are exported but whose restore
+// needs more than the dump carries. They do not change the exit status.
+var warnings io.Writer = os.Stderr
+
+// invalidPropertyGraphs returns the selected graphs of db that the server
+// reports as not VALID, and warns about each. Such a graph's declaration no
+// longer fits its tables, for example because a table it names was dropped.
+// The declaration is exported as it is, like a view over a dropped table:
+// creating it in the target needs those tables and columns.
+func invalidPropertyGraphs(ctx context.Context, db string, tables Tables) (map[string]bool, error) {
+	selected := make(map[string]bool)
+	for _, tbl := range tables {
+		if tbl.Kind == catalog.SystemGraphRel {
+			selected[tbl.Name] = true
+		}
+	}
+	if len(selected) == 0 {
+		return nil, nil
+	}
+	r, err := conn.QueryContext(ctx, "show property graphs from "+quoteIdentifier(db))
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	status := make(map[string]string, len(selected))
+	for r.Next() {
+		var name, state string
+		if err = r.Scan(&name, &state); err != nil {
+			return nil, err
+		}
+		status[name] = state
+	}
+	if err = r.Err(); err != nil {
+		return nil, err
+	}
+	invalid := make(map[string]bool)
+	for _, tbl := range tables {
+		if !selected[tbl.Name] || status[tbl.Name] == "VALID" {
+			continue
+		}
+		invalid[tbl.Name] = true
+		state := status[tbl.Name]
+		if state == "" {
+			state = "unknown"
+		}
+		fmt.Fprintf(warnings, "modump warning: property graph %s.%s is %s: its declaration no longer fits its tables, "+
+			"so restoring the dump fails at this graph unless the target has the tables and columns it declares\n",
+			quoteIdentifier(db), quoteIdentifier(tbl.Name), state)
+	}
+	return invalid, nil
+}
+
+// getCreatePropertyGraph returns a graph's stored declaration. The server
+// renders it with every identifier quoted and without the database, so it
+// replays in the database the dump is restored into. Replay checks the
+// declaration against the tables: a graph INVALID in the source, whose table
+// is gone, needs that table restored first, as a view over it does.
+func getCreatePropertyGraph(db, graph string) (string, error) {
+	r := conn.QueryRow("show create property graph " + quoteIdentifier(db) + "." + quoteIdentifier(graph))
+	var create string
+	if err := r.Scan(&graph, &create); err != nil {
+		return "", err
+	}
+	if !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(create)), "CREATE PROPERTY GRAPH ") {
+		return "", moerr.NewInternalErrorNoCtxf(
+			"invalid SHOW CREATE PROPERTY GRAPH output for `%s`.`%s`: missing CREATE PROPERTY GRAPH head, got: %.80q", db, graph, create)
 	}
 	return create, nil
 }

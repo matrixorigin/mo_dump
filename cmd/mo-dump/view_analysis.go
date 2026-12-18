@@ -30,6 +30,9 @@ type viewAnalysis struct {
 	advisory            map[viewName]struct{}
 	usesDefaultDatabase bool
 	create              string
+	// The parser environment of create.
+	sqlMode             string
+	lowerCaseTableNames int64
 }
 
 func analyzeView(ctx context.Context, database, ddl string, mode viewSQLMode) (viewAnalysis, error) {
@@ -42,7 +45,15 @@ func analyzeView(ctx context.Context, database, ddl string, mode viewSQLMode) (v
 	}
 	statements, err := mysql.ParseWithSQLMode(ctx, ddl, mode.lowerCaseTableNames, sqlMode)
 	if err != nil {
-		return viewAnalysis{}, err
+		quoted, changed := quoteJSONTableIdentifiers(ddl, sqlMode)
+		if !changed {
+			return viewAnalysis{}, err
+		}
+		var retryErr error
+		if statements, retryErr = mysql.ParseWithSQLMode(ctx, quoted, mode.lowerCaseTableNames, sqlMode); retryErr != nil {
+			return viewAnalysis{}, err
+		}
+		ddl = quoted
 	}
 	defer func() {
 		for _, statement := range statements {
@@ -77,7 +88,10 @@ func analyzeView(ctx context.Context, database, ddl string, mode viewSQLMode) (v
 	if err := collector.walk(reflect.ValueOf(query), nil); err != nil {
 		return viewAnalysis{}, err
 	}
-	analysis := viewAnalysis{references: collector.refs, usesDefaultDatabase: collector.usesDefaultDatabase, create: ddl}
+	analysis := viewAnalysis{
+		references: collector.refs, usesDefaultDatabase: collector.usesDefaultDatabase, create: ddl,
+		sqlMode: sqlMode, lowerCaseTableNames: mode.lowerCaseTableNames,
+	}
 	// Required expansion finishes first. Optional prerequisites can improve
 	// portability to older eager binders, but never invalidate a lazy view.
 	collector.refs = make(map[viewName]struct{})

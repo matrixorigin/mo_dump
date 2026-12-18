@@ -82,17 +82,26 @@ func showDumpView(out *dumpSink, view dumpView, mode viewSQLMode) error {
 		flags := viewParserMode(view.definition.parserSQLMode())
 		out.printf("SET SESSION sql_mode = CONCAT_WS(',', NULLIF(TRIM(BOTH ',' FROM %s), ''), NULLIF(X'%x', ''));\n", target, flags)
 	}
-	// An unused saved default is not a prerequisite. Select the owner even
-	// for legacy empty defaults, so unqualified CREATE targets remain stable.
-	database := view.name.database
-	if analysis.usesDefaultDatabase {
-		database = view.defaultDatabase()
+	if view.intoSession {
+		create, err := sessionViewDDL(view, analysis)
+		if err != nil {
+			return err
+		}
+		out.printf("DROP VIEW IF EXISTS %s;\n", quoteIdentifier(view.name.name))
+		showCreateTable(out, create, true)
+	} else {
+		// An unused saved default is not a prerequisite. Select the owner even
+		// for legacy empty defaults, so unqualified CREATE targets remain stable.
+		database := view.name.database
+		if analysis.usesDefaultDatabase {
+			database = view.defaultDatabase()
+		}
+		if database != "" {
+			out.printf("USE %s;\n\n", quoteIdentifier(database))
+		}
+		out.printf("DROP VIEW IF EXISTS %s.%s;\n", quoteIdentifier(view.name.database), quoteIdentifier(view.name.name))
+		showCreateTable(out, analysis.create, true)
 	}
-	if database != "" {
-		out.printf("USE %s;\n\n", quoteIdentifier(database))
-	}
-	out.printf("DROP VIEW IF EXISTS %s.%s;\n", quoteIdentifier(view.name.database), quoteIdentifier(view.name.name))
-	showCreateTable(out, analysis.create, true)
 	if view.definition != nil {
 		out.printf("SET SESSION sql_mode = @modump_saved_sql_mode;\n")
 	}
