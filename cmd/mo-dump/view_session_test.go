@@ -120,6 +120,12 @@ func TestShowDumpViewIntoSession(t *testing.T) {
 			create: "CREATE VIEW src.v AS WITH x AS (SELECT 42 AS id) SELECT w.id FROM " +
 				"(WITH y AS (SELECT id FROM src.x), x AS (SELECT 2 AS id) SELECT id FROM y) AS w",
 			wantErr: "view src.v: without database src, its names would bind other objects"},
+		// The later sibling masks x in a's body, and no enclosing x exists:
+		// both rules read the table there, though a WITH around it
+		// declares x.
+		{name: "cte_masked_without_enclosing_definition", defaultDatabase: "src",
+			create: "CREATE VIEW src.v AS WITH a AS (SELECT id FROM src.x), x AS (SELECT 2 AS id) SELECT id FROM a",
+			want:   "CREATE VIEW v AS WITH a AS (SELECT id FROM x), x AS (SELECT 2 AS id) SELECT id FROM a"},
 		// A relation in scope of the column: its own block, the ORDER BY of
 		// that block, or a block that encloses it.
 		{name: "column_table_order_by", defaultDatabase: "src",
@@ -262,9 +268,33 @@ func TestShowDumpViewIntoSession(t *testing.T) {
 		{name: "historical_wrapped_cte_other_database", defaultDatabase: "src", current: true,
 			create: "CREATE VIEW src.v AS WITH c AS (WITH q AS (SELECT x FROM other.t {snapshot='history'}) (SELECT x FROM q)) SELECT x FROM c",
 			want:   "CREATE VIEW v AS WITH c AS (WITH q AS (SELECT x FROM other.t {snapshot='history'}) (SELECT x FROM q)) SELECT x FROM c"},
+		// Both rule sets bind src.t in the body of t to the table, so the
+		// view has no guard; without its database, the old rules take t for
+		// the CTE itself and fail.
+		{name: "cte_body_reads_table_of_its_name", defaultDatabase: "src",
+			create:  "CREATE VIEW src.v AS WITH t AS (SELECT x FROM src.t) SELECT x FROM t",
+			wantErr: "its names would bind other objects"},
+		{name: "cte_body_reads_table_of_its_name_current", defaultDatabase: "src", current: true,
+			create:  "CREATE VIEW src.v AS WITH t AS (SELECT x FROM src.t) SELECT x FROM t",
+			wantErr: "its names would bind other objects"},
 		{name: "historical_in_sample", defaultDatabase: "src",
 			create:  "CREATE VIEW src.v AS SELECT SAMPLE((SELECT MAX(id) FROM src.person {snapshot='history'}), 1 ROWS) AS m FROM x",
 			wantErr: "view src.v reads person at a snapshot"},
+		// The current rules bind an outer page of a WITH query outside its
+		// CTEs: nation and t name tables there, and the view's own database
+		// holds only the current t.
+		{name: "page_reads_default_database", database: "owned", defaultDatabase: "tpch", current: true,
+			create:  "CREATE VIEW owned.v AS (WITH nation AS (SELECT 7 AS n) SELECT 1 AS x UNION ALL SELECT 2 AS x LIMIT 2) ORDER BY x * (SELECT MAX(n) FROM nation) LIMIT 1",
+			wantErr: "view owned.v resolves unqualified names in database tpch"},
+		{name: "no_page_reads_cte", database: "owned", defaultDatabase: "tpch", current: true,
+			create: "CREATE VIEW owned.v AS (WITH nation AS (SELECT 7 AS n) SELECT 1 AS x UNION ALL SELECT 2 AS x) ORDER BY x * (SELECT MAX(n) FROM nation) LIMIT 1",
+			want:   "CREATE VIEW v AS (WITH nation AS (SELECT 7 AS n) SELECT 1 AS x UNION ALL SELECT 2 AS x) ORDER BY x * (SELECT MAX(n) FROM nation) LIMIT 1"},
+		{name: "historical_page", defaultDatabase: "src", current: true,
+			create:  "CREATE VIEW src.v AS (WITH t AS (SELECT 7 AS x) SELECT 1 AS x UNION ALL SELECT 2 AS x LIMIT 2) ORDER BY x * (SELECT MAX(x) FROM t {snapshot='history'}) LIMIT 1",
+			wantErr: "view src.v reads t at a snapshot"},
+		{name: "historical_no_page", defaultDatabase: "src", current: true,
+			create: "CREATE VIEW src.v AS (WITH t AS (SELECT 7 AS x) SELECT 1 AS x UNION ALL SELECT 2 AS x) ORDER BY x * (SELECT MAX(x) FROM t {snapshot='history'}) LIMIT 1",
+			want:   "CREATE VIEW v AS (WITH t AS (SELECT 7 AS x) SELECT 1 AS x UNION ALL SELECT 2 AS x) ORDER BY x * (SELECT MAX(x) FROM t {snapshot='history'}) LIMIT 1"},
 		{name: "historical_cte_name", defaultDatabase: "src",
 			create: "CREATE VIEW src.v AS WITH person AS (SELECT 1 AS id) SELECT id FROM person {snapshot='history'}",
 			want:   "CREATE VIEW v AS WITH person AS (SELECT 1 AS id) SELECT id FROM person {snapshot='history'}"},

@@ -21,28 +21,20 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
-// strippedNameShadowed reports whether a name that loses database may bind
-// another object than before.
-//
-// A relation database.name becomes name, which a CTE in scope may also be
-// called. Servers resolve such a name by different CTE scope rules: by the
-// current ones a name masked by a later declaration of the same WITH reads
-// the enclosing CTE of that name, by the old ones the catalog. The binding
-// comparison below models the old rules only, so any CTE of that name in
-// scope of the relation refuses the rewrite. Both rule sets look up CTE names
-// only in enclosing WITH clauses.
-//
-// A column database.table.column becomes table.column, which another relation
-// called table may bind: a CTE in scope, or an alias or a table of another
-// database in the FROM clause of the column's query block or of a block that
-// encloses it. A relation of a nested block, or of another branch of a set
-// operation, is out of the column's scope.
+// strippedColumnTableShadowed reports whether a column given as
+// database.table.column, which loses database, names a table that another
+// relation may also be called: a CTE in scope, or an alias or a table of
+// another database in the FROM clause of the column's query block or of a
+// block that encloses it. A relation of a nested block, or of another branch
+// of a set operation, is out of the column's scope. Without its database the
+// column could bind that relation.
 //
 // The server binds a CTE body in the scope of its declaration: the blocks
 // that enclose the declaring query and the CTEs declared before it, but not
 // the declaring query's FROM clause. All the CTEs of a recursive WITH are
-// taken to be in scope of each of its bodies.
-func strippedNameShadowed(created *tree.CreateView, database string, lowerCaseTableNames int64) bool {
+// taken to be in scope of each of its bodies. Relations, unlike columns, are
+// compared by their bindings under both CTE scope rules.
+func strippedColumnTableShadowed(created *tree.CreateView, database string, lowerCaseTableNames int64) bool {
 	shadowed := false
 	// ctes are the CTE names in scope; relations also hold the aliases and
 	// tables of other databases that a column qualifier may bind.
@@ -93,12 +85,6 @@ func strippedNameShadowed(created *tree.CreateView, database string, lowerCaseTa
 					shadowed = slices.ContainsFunc(relations, func(name string) bool { return sameIdentifier(name, node.CStrParts[1].Origin()) })
 				}
 				return
-			case *tree.TableName:
-				if node.ExplicitSchema && sameDatabaseName(string(node.SchemaName), database, lowerCaseTableNames) &&
-					slices.ContainsFunc(ctes, func(name string) bool { return sameIdentifier(name, string(node.ObjectName)) }) {
-					shadowed = true
-					return
-				}
 			case *tree.Select:
 				visitQuery(node, ctes, relations)
 				return

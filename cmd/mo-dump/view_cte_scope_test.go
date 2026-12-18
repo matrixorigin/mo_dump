@@ -45,6 +45,10 @@ func TestViewCTEScopeMatchesServer(t *testing.T) {
 	}{
 		{name: "reviewer_displaced", query: "WITH z_source AS (SELECT 1 AS x) SELECT * FROM (WITH a AS (SELECT x FROM z_source), z_source AS (SELECT 2 AS x) SELECT x FROM a) w",
 			oldErr: "z_source reads a table or view by the old rules and a CTE by the current ones"},
+		{name: "reviewer_wrapper", query: "WITH c AS (WITH q AS (SELECT x FROM z_source) (SELECT x FROM q)) SELECT c.x FROM c",
+			current: []string{"z_source"}, oldErr: "-"},
+		{name: "paren_with_merge", query: "WITH a AS (SELECT x FROM s) (WITH b AS (SELECT x FROM t) SELECT a.x FROM a, b)",
+			current: []string{"s", "t"}, oldErr: "-"},
 		{name: "masked_no_outer", query: "WITH a AS (SELECT x FROM p), p AS (SELECT 1 AS x) SELECT * FROM a",
 			current: []string{"p"}, old: []string{"p"}},
 		{name: "nested_forward_shadow", query: "WITH p AS (SELECT 42 AS x) SELECT * FROM (WITH y AS (SELECT * FROM p), p AS (SELECT 7 AS x) SELECT * FROM y) q",
@@ -82,6 +86,14 @@ func TestViewCTEScopeMatchesServer(t *testing.T) {
 			current: []string{"t"}, oldErr: "nonrecursive CTE t references itself"},
 		{name: "inner_same_name", query: "WITH s AS (SELECT 1 AS x) SELECT * FROM (WITH s AS (SELECT x FROM s) SELECT * FROM s) w",
 			oldErr: "nonrecursive CTE s references itself"},
+		// A parenthesized WITH declares into the enclosing block: the inner
+		// body still reads the outer CTE it displaced, not a table x.
+		{name: "paren_same_name", query: "WITH x AS (SELECT n FROM z_source) (WITH x AS (SELECT n FROM x) SELECT n FROM x)",
+			current: []string{"z_source"}, oldErr: "-"},
+		{name: "paren_same_name_sibling", query: "WITH x AS (SELECT n FROM z_source) (WITH y AS (SELECT n FROM x), x AS (SELECT n + 10 AS n FROM x) SELECT n FROM y)",
+			current: []string{"z_source"}, oldErr: "-"},
+		{name: "double_paren_same_name", query: "WITH x AS (SELECT n FROM z_source) ((WITH x AS (SELECT n + 100 AS n FROM x) SELECT n FROM x))",
+			current: []string{"z_source"}, oldErr: "-"},
 		{name: "union_body", query: "WITH c AS ((SELECT x FROM s) UNION (SELECT x FROM t)) SELECT * FROM c",
 			current: []string{"s", "t"}, old: []string{"s", "t"}},
 		{name: "displaced_chain", query: "WITH z AS (SELECT 1 AS x) SELECT * FROM (WITH z AS (SELECT 2 AS x) SELECT * FROM (WITH a AS (SELECT x FROM z), z AS (SELECT 3 AS x) SELECT * FROM a) i) o",
@@ -110,6 +122,8 @@ func TestViewCTEScopeMatchesServer(t *testing.T) {
 		// them, so its ORDER BY sees t but not u.
 		{name: "page_inner_with_moves", query: "WITH a AS (SELECT 1 AS z) ((WITH t AS (SELECT 1 AS k) (WITH u AS (SELECT 7 AS x) SELECT 1 AS x UNION ALL SELECT 2 AS x) ORDER BY x * (SELECT max(x) FROM u))) LIMIT 1",
 			current: []string{"u"}, oldErr: "u reads a CTE by the old rules and a table or view by the current ones"},
+		{name: "page_inner_with_stops", query: "WITH a AS (SELECT 1 AS z) ((WITH t AS (SELECT 1 AS k) (WITH u AS (SELECT 7 AS x) SELECT 1 AS x UNION ALL SELECT 2 AS x) ORDER BY x * (SELECT max(x) FROM u)))",
+			current: []string{"u"}, oldErr: "-"},
 		// The pages of that moved layer are not counted again: inside it, one
 		// ORDER BY over a WITH query without pages binds as one block.
 		{name: "page_moved_layer_inner_block", query: "WITH a AS (SELECT 1 AS z) (WITH t AS (SELECT 1 AS k) ((WITH u AS (SELECT 7 AS x) SELECT 1 AS x UNION ALL SELECT 2 AS x) ORDER BY x * (SELECT max(x) FROM u)) ORDER BY x) LIMIT 1",
@@ -171,7 +185,10 @@ func cteScopeReferences(query string, marker *int64) ([]string, string, error) {
 }
 
 // The reviewed dumps: with the current rules a masked name reads the
-// displaced CTE, so a view z_source that reads the consumer is no cycle.
+// displaced CTE, so a view z_source that reads the consumer is no cycle; and
+// a parenthesized CTE body keeps its WITH, so the consumer follows the view
+// z_source it reads; and a parenthesized WITH of the same name reads the
+// outer CTE.
 func TestOrderViewsByCurrentCTEScope(t *testing.T) {
 	marker := currentCTEScopeProtocol
 	view := func(name, query string) dumpView {
@@ -186,6 +203,21 @@ func TestOrderViewsByCurrentCTEScope(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []viewName{{"d", "consumer"}, {"d", "z_source"}}, []viewName{ordered[0].name, ordered[1].name})
 
+	consumer = view("a_consumer", "WITH c AS (WITH q AS (SELECT x FROM z_source) (SELECT x FROM q)) SELECT c.x FROM c")
+	source = view("z_source", "SELECT 1 AS x")
+	ordered, err = orderDumpViews(context.Background(), []dumpView{consumer, source}, mode)
+	require.NoError(t, err)
+	require.Equal(t, []viewName{{"d", "z_source"}, {"d", "a_consumer"}}, []viewName{ordered[0].name, ordered[1].name})
+
+	// A parenthesized WITH of the same name reads the outer CTE, so a view
+	// x that reads the consumer is no cycle.
+	source = view("z_source", "SELECT 1 AS n")
+	consumer = view("a_consumer", "WITH x AS (SELECT n FROM z_source) (WITH x AS (SELECT n FROM x) SELECT n FROM x)")
+	reader := view("x", "SELECT n FROM a_consumer")
+	ordered, err = orderDumpViews(context.Background(), []dumpView{source, consumer, reader}, mode)
+	require.NoError(t, err)
+	require.Equal(t, []viewName{{"d", "z_source"}, {"d", "a_consumer"}, {"d", "x"}},
+		[]viewName{ordered[0].name, ordered[1].name, ordered[2].name})
 }
 
 // A current view that the old rules bind differently is preceded by the
@@ -195,17 +227,18 @@ func TestCurrentRulesGuard(t *testing.T) {
 	const displaced = "WITH z_source AS (SELECT 1 AS x) SELECT * FROM (WITH a AS (SELECT x FROM z_source), z_source AS (SELECT 2 AS x) SELECT x FROM a) w"
 	marker := currentCTEScopeProtocol
 	for _, tt := range []struct {
-		name, query string
-		guarded     bool
+		name, query          string
+		intoSession, guarded bool
 	}{
 		{name: "displaced", query: displaced, guarded: true},
+		{name: "displaced_into_session", query: displaced, intoSession: true, guarded: true},
 		{name: "same_bindings", query: "WITH a AS (SELECT x FROM s), b AS (SELECT x FROM a) SELECT * FROM b"},
 		{name: "order_then_limit", query: "(WITH a AS (SELECT 2 AS x UNION ALL SELECT 1 AS x) SELECT x FROM a ORDER BY x DESC) LIMIT 1"},
 		{name: "limit_then_order", query: "(WITH a AS (SELECT 2 AS x UNION ALL SELECT 1 AS x) SELECT x FROM a LIMIT 1) ORDER BY x DESC", guarded: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			definition := viewDefinition{Stmt: "CREATE VIEW d.v AS " + tt.query, DefaultDatabase: "d", CTEScopeProtocol: &marker}
-			view := dumpView{name: viewName{"d", "v"}, create: definition.Stmt, definition: &definition}
+			view := dumpView{name: viewName{"d", "v"}, create: definition.Stmt, definition: &definition, intoSession: tt.intoSession}
 			var buf bytes.Buffer
 			require.NoError(t, showDumpView(sinkOver(&buf), view, viewSQLMode{lowerCaseTableNames: 1}))
 			got := buf.String()
@@ -216,11 +249,52 @@ func TestCurrentRulesGuard(t *testing.T) {
 			}
 			require.Equal(t, 1, strings.Count(got, currentRulesGuard), got)
 			require.Less(t, guard, drop, got)
-			// The guard binds in the view's database, so the old server
-			// reports the missing table, not a missing database.
-			require.Less(t, strings.Index(got, "USE `d`;"), guard, got)
+			if !tt.intoSession {
+				// The guard binds in the view's database, so the old server
+				// reports the missing table, not a missing database.
+				require.Less(t, strings.Index(got, "USE `d`;"), guard, got)
+			}
 		})
 	}
+}
+
+// A guarded view is recreated only by a server with the current rules, so a
+// selection from one database compares its bindings by those rules alone:
+// the old ones need not bind it. Its own name and the names of its query
+// lose the database as for any view, and the output is the same whether
+// the view was named with its database or not.
+func TestCurrentRulesGuardIntoSession(t *testing.T) {
+	marker := currentCTEScopeProtocol
+	for _, tt := range []struct {
+		name, query, want string
+	}{
+		// The old rules take the inner t for the CTE itself, an error.
+		{name: "self_reference", query: "WITH t AS (SELECT x FROM t) SELECT x FROM t",
+			want: "WITH t AS (SELECT x FROM t) SELECT x FROM t"},
+		{name: "self_reference_qualified_read", query: "WITH t AS (SELECT x FROM t) SELECT t.x FROM t, d.y",
+			want: "WITH t AS (SELECT x FROM t) SELECT t.x FROM t, y"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			creates := []string{"CREATE VIEW d.v AS ", "CREATE VIEW v AS "}
+			outputs := make([]string, 0, len(creates))
+			for _, create := range creates {
+				definition := viewDefinition{Stmt: create + tt.query, DefaultDatabase: "d", CTEScopeProtocol: &marker}
+				view := dumpView{name: viewName{"d", "v"}, create: definition.Stmt, definition: &definition, intoSession: true}
+				var buf bytes.Buffer
+				require.NoError(t, showDumpView(sinkOver(&buf), view, viewSQLMode{lowerCaseTableNames: 1}), create)
+				require.Contains(t, buf.String(), currentRulesGuard+"DROP VIEW IF EXISTS `v`;\nCREATE VIEW v AS "+tt.want+";\n")
+				outputs = append(outputs, buf.String())
+			}
+			require.Equal(t, outputs[0], outputs[1])
+		})
+	}
+	// By the current rules the outer t of a snapshot read is the CTE, which
+	// ignores the snapshot; the old rules, which do not count, fail.
+	definition := viewDefinition{Stmt: "CREATE VIEW d.v AS WITH t AS (SELECT x FROM t) SELECT x FROM t {snapshot='s'}", DefaultDatabase: "d", CTEScopeProtocol: &marker}
+	view := dumpView{name: viewName{"d", "v"}, create: definition.Stmt, definition: &definition, intoSession: true}
+	var buf bytes.Buffer
+	require.NoError(t, showDumpView(sinkOver(&buf), view, viewSQLMode{lowerCaseTableNames: 1}))
+	require.Contains(t, buf.String(), currentRulesGuard+"DROP VIEW IF EXISTS `v`;\nCREATE VIEW v AS WITH t AS (SELECT x FROM t) SELECT x FROM t {snapshot='s'};")
 }
 
 // A marker this client does not know names rules it cannot follow.

@@ -239,7 +239,7 @@ func sessionViewDDL(view dumpView, analysis viewAnalysis) (string, error) {
 			"dump this view with its whole database", database, view.name.name, database)
 	}
 	if !parseOneView(analysis.create, analysis, func(created *tree.CreateView) bool {
-		return !strippedNameShadowed(created, database, lower)
+		return !strippedColumnTableShadowed(created, database, lower)
 	}) {
 		return "", fmt.Errorf("view %s.%s: without database %s, its names would bind other objects, as a selection from one database restores into the session's database; "+
 			"dump this view with its whole database", database, view.name.name, database)
@@ -248,13 +248,24 @@ func sessionViewDDL(view dumpView, analysis viewAnalysis) (string, error) {
 	// the table, but person may name a CTE of the view, and src.dual names
 	// a table where dual is the virtual row source. Every name must bind
 	// as before, with the session's database in place of the view's own.
-	before, beforeOK := relationBindings(analysis.create, database, analysis)
-	after, afterOK := relationBindings(ddl, database, analysis)
-	if !beforeOK || !afterOK || !slices.EqualFunc(before, after, func(a, b viewBinding) bool {
-		return a.kind == b.kind && a.cte == b.cte && a.name == b.name && sameDatabaseName(a.database, b.database, lower)
-	}) {
-		return "", fmt.Errorf("view %s.%s: without database %s, its names would bind other objects, as a selection from one database restores into the session's database; "+
-			"dump this view with its whole database", database, view.name.name, database)
+	// The restore server binds CTE names by the current rules, or by the
+	// old ones when it predates them; the names must keep their bindings
+	// under both. A view that the old rules would bind otherwise, or not at
+	// all, follows a guard that fails on such a server: then only the
+	// current rules count.
+	rules := []bool{false, true}
+	if analysis.oldRulesChange != "" {
+		rules = []bool{true}
+	}
+	for _, current := range rules {
+		before, beforeOK := relationBindings(analysis.create, database, analysis, current)
+		after, afterOK := relationBindings(ddl, database, analysis, current)
+		if !beforeOK || !afterOK || !slices.EqualFunc(before, after, func(a, b viewBinding) bool {
+			return a.kind == b.kind && a.cte == b.cte && a.name == b.name && sameDatabaseName(a.database, b.database, lower)
+		}) {
+			return "", fmt.Errorf("view %s.%s: without database %s, its names would bind other objects, as a selection from one database restores into the session's database; "+
+				"dump this view with its whole database", database, view.name.name, database)
+		}
 	}
 	if !parseOneView(analysis.create, analysis, func(created *tree.CreateView) bool {
 		return !expressionNamesChange(created, database, lower)
@@ -266,11 +277,12 @@ func sessionViewDDL(view dumpView, analysis viewAnalysis) (string, error) {
 }
 
 // relationBindings lists what each relation name of the view binds to when
-// unqualified names resolve in database.
-func relationBindings(ddl, database string, analysis viewAnalysis) ([]viewBinding, bool) {
+// unqualified names resolve in database, by the current CTE rules or the old
+// ones.
+func relationBindings(ddl, database string, analysis viewAnalysis, current bool) ([]viewBinding, bool) {
 	var bindings []viewBinding
 	ok := parseOneView(ddl, analysis, func(created *tree.CreateView) bool {
-		collector := viewReferenceCollector{defaultDatabase: database, refs: make(map[viewName]struct{}), bindings: &bindings}
+		collector := viewReferenceCollector{defaultDatabase: database, refs: make(map[viewName]struct{}), current: current, bindings: &bindings}
 		return collector.walk(reflect.ValueOf(created.AsSource), nil) == nil
 	})
 	return bindings, ok
@@ -279,13 +291,14 @@ func relationBindings(ddl, database string, analysis viewAnalysis) ([]viewBindin
 // ownSnapshotRead returns a relation of database that the view may read at a
 // snapshot: a name qualified with database, or an unqualified name that the
 // binding walk does not bind to a CTE. Every table name of the definition is
-// looked at, also those of clauses the walk passes over, such as the WITH of
-// a parenthesized CTE body, which the old rules discard and the current ones
-// bind.
+// looked at, also those of clauses the walk passes over. The walk follows
+// the current CTE rules: by the analysis, the old rules bind the names of
+// the view the same, or a guard keeps the view from servers with the old
+// rules.
 func ownSnapshotRead(ddl, database string, analysis viewAnalysis) (name string, found bool) {
 	parseOneView(ddl, analysis, func(created *tree.CreateView) bool {
-		ctes := make(map[*tree.TableName]struct{})
-		collector := viewReferenceCollector{defaultDatabase: database, refs: make(map[viewName]struct{}), cteTables: ctes}
+		bound := &viewBindings{ctes: make(map[*tree.TableName]*tree.CTE)}
+		collector := viewReferenceCollector{defaultDatabase: database, refs: make(map[viewName]struct{}), current: true, bound: bound}
 		// A failed walk binds fewer names to CTEs, which refuses more.
 		_ = collector.walk(reflect.ValueOf(created.AsSource), nil)
 		var visit func(value reflect.Value)
@@ -299,7 +312,7 @@ func ownSnapshotRead(ddl, database string, analysis viewAnalysis) (name string, 
 					return
 				}
 				if node, ok := interfaceOf(value).(*tree.TableName); ok && node.AtTsExpr != nil {
-					_, cte := ctes[node]
+					cte := bound.ctes[node] != nil
 					if node.ExplicitSchema && sameDatabaseName(string(node.SchemaName), database, analysis.lowerCaseTableNames) ||
 						!node.ExplicitSchema && !cte {
 						name, found = strings.Clone(string(node.ObjectName)), true
