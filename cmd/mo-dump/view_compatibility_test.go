@@ -376,10 +376,11 @@ func TestDumpViewDependencies(t *testing.T) {
 			}
 			var err error
 			output := captureIdentifierOutput(t, func() { err = runDumpDataOverStdout(t, &opt, context.Background()) })
-			if mode == "ordered" || mode == "nested forward shadow" || mode == "ansi quoted" {
+			if mode == "ordered" || mode == "ansi quoted" {
 				require.NoError(t, err)
-				require.Contains(t, output, "DROP VIEW IF EXISTS `d`."+quoteIdentifier(parentName)+";\n"+parent+";")
-				require.Contains(t, output, "DROP VIEW IF EXISTS `d`.`a_child`;\n"+child+";")
+				require.NotContains(t, output, "USE ")
+				require.Contains(t, output, "DROP VIEW IF EXISTS "+quoteIdentifier(parentName)+";\n"+parent+";")
+				require.Contains(t, output, "DROP VIEW IF EXISTS `a_child`;\n"+child+";")
 				require.Less(t, strings.Index(output, parent), strings.Index(output, child))
 				require.Equal(t, 2, strings.Count(output, "SET SESSION sql_mode = @modump_saved_sql_mode;"))
 				require.True(t, strings.HasSuffix(output, "SET foreign_key_checks = 1;\n"))
@@ -387,6 +388,11 @@ func TestDumpViewDependencies(t *testing.T) {
 				require.Error(t, err)
 				if mode == "mode error" {
 					require.ErrorIs(t, err, injected)
+				}
+				if mode == "nested forward shadow" {
+					// Saved without a CTE scope marker, the old rules read the
+					// view p where the current ones read the outer CTE p.
+					require.ErrorContains(t, err, "p reads a table or view by the old rules and a CTE by the current ones")
 				}
 				// The dump preamble (fk preset + sql_mode pin for
 				// matrixorigin/matrixone#30587) is emitted before any

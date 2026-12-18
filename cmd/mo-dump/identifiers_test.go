@@ -295,7 +295,7 @@ func TestDumpOtherRelationIdentifiers(t *testing.T) {
 			var rows *sqlmock.Rows
 			if kind == catalog.SystemViewRel {
 				ddl = "CREATE VIEW `a``b` AS SELECT 1"
-				drop = "DROP VIEW IF EXISTS `d`.`a``b`;\n"
+				drop = "DROP VIEW IF EXISTS `a``b`;\n"
 				rows = sqlmock.NewRows([]string{"relname", "viewdef"}).AddRow("a`b", viewDefinitionJSON(t, "d", ddl, ""))
 			} else {
 				ddl = "CREATE EXTERNAL TABLE `a``b` (id INT)"
@@ -310,7 +310,9 @@ func TestDumpOtherRelationIdentifiers(t *testing.T) {
 			}
 			got := captureIdentifierOutput(t, func() { require.NoError(t, runDumpDataOverStdout(t, &opt, context.Background())) })
 			if kind == catalog.SystemViewRel {
-				require.Contains(t, got, "USE `d`;\n\n"+drop+ddl+";\n\n\nSET SESSION sql_mode = @modump_saved_sql_mode;\nSET foreign_key_checks = 1;\n")
+				// A selection from one database restores into the session's database.
+				require.NotContains(t, got, "USE ")
+				require.Contains(t, got, drop+ddl+";\n\n\nSET SESSION sql_mode = @modump_saved_sql_mode;\nSET foreign_key_checks = 1;\n")
 			} else {
 				require.Equal(t, "SET foreign_key_checks = 0;\n\nSET @MODUMP_SCRIPT_SAVED_SQL_MODE=@@SESSION.sql_mode;\nSET SESSION sql_mode=(SELECT TRIM(BOTH ',' FROM REPLACE(CONCAT(',',@@session.sql_mode,','),',NO_BACKSLASH_ESCAPES,',',')));\n\n\n"+drop+ddl+";\n\n\nSET foreign_key_checks = 1;\n", got)
 			}
