@@ -170,10 +170,8 @@ func databaseQualifiers(value reflect.Value, database string, lowerCaseTableName
 		return databaseQualifiers(value.Elem(), database, lowerCaseTableNames)
 	case reflect.Struct:
 		count := 0
-		for i := 0; i < value.NumField(); i++ {
-			if value.Type().Field(i).IsExported() {
-				count += databaseQualifiers(value.Field(i), database, lowerCaseTableNames)
-			}
+		for _, field := range nodeFields(value) {
+			count += databaseQualifiers(field, database, lowerCaseTableNames)
 		}
 		return count
 	case reflect.Slice, reflect.Array:
@@ -310,10 +308,8 @@ func ownSnapshotRead(ddl, database string, analysis viewAnalysis) (name string, 
 				}
 				visit(value.Elem())
 			case reflect.Struct:
-				for i := 0; i < value.NumField(); i++ {
-					if value.Type().Field(i).IsExported() {
-						visit(value.Field(i))
-					}
+				for _, field := range nodeFields(value) {
+					visit(field)
 				}
 			case reflect.Slice, reflect.Array:
 				for i := 0; i < value.Len(); i++ {
@@ -361,14 +357,22 @@ func expressionNamesChange(created *tree.CreateView, database string, lowerCaseT
 		case reflect.Struct:
 			// A query's select items are values, not pointers.
 			if item, ok := interfaceOf(value).(tree.SelectExpr); ok {
-				if _, column := item.Expr.(*tree.UnresolvedName); seen && !column && (item.As == nil || item.As.Empty()) &&
-					databaseQualifiers(reflect.ValueOf(item.Expr), database, lowerCaseTableNames) > 0 {
-					return true
+				// SAMPLE returns a column for each argument, named like a
+				// select item of its own.
+				named := tree.Exprs{item.Expr}
+				if sample, ok := item.Expr.(*tree.SampleExpr); ok {
+					named, _ = sample.GetColumns()
+				}
+				for _, expr := range named {
+					if _, column := expr.(*tree.UnresolvedName); seen && !column && (item.As == nil || item.As.Empty()) &&
+						databaseQualifiers(reflect.ValueOf(expr), database, lowerCaseTableNames) > 0 {
+						return true
+					}
 				}
 				return visit(reflect.ValueOf(item.Expr), false)
 			}
-			for i := 0; i < value.NumField(); i++ {
-				if value.Type().Field(i).IsExported() && visit(value.Field(i), seen) {
+			for _, field := range nodeFields(value) {
+				if visit(field, seen) {
 					return true
 				}
 			}

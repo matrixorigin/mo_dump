@@ -107,10 +107,8 @@ func strippedNameShadowed(created *tree.CreateView, database string, lowerCaseTa
 			}
 			visit(value.Elem(), ctes, relations)
 		case reflect.Struct:
-			for i := 0; i < value.NumField(); i++ {
-				if value.Type().Field(i).IsExported() {
-					visit(value.Field(i), ctes, relations)
-				}
+			for _, field := range nodeFields(value) {
+				visit(field, ctes, relations)
 			}
 		case reflect.Slice, reflect.Array:
 			for i := 0; i < value.Len(); i++ {
@@ -198,6 +196,12 @@ func fromRelations(value reflect.Value, ctes []string, database string, lowerCas
 				if ownTable(node.Expr, ctes, database, lowerCaseTableNames) {
 					return
 				}
+				// An alias replaces the name of what it renames: only the
+				// alias may qualify a column.
+				if node.As.Alias != "" {
+					names = append(names, string(node.As.Alias))
+					return
+				}
 			case *tree.AliasClause:
 				names = append(names, string(node.Alias))
 			}
@@ -206,10 +210,8 @@ func fromRelations(value reflect.Value, ctes []string, database string, lowerCas
 			if alias, ok := interfaceOf(value).(tree.AliasClause); ok {
 				names = append(names, string(alias.Alias))
 			}
-			for i := 0; i < value.NumField(); i++ {
-				if value.Type().Field(i).IsExported() {
-					visit(value.Field(i))
-				}
+			for _, field := range nodeFields(value) {
+				visit(field)
 			}
 		case reflect.Slice, reflect.Array:
 			for i := 0; i < value.Len(); i++ {
@@ -234,6 +236,23 @@ func ownTable(expr tree.TableExpr, ctes []string, database string, lowerCaseTabl
 		return sameDatabaseName(string(table.SchemaName), database, lowerCaseTableNames)
 	}
 	return name != "dual" && !slices.ContainsFunc(ctes, func(cte string) bool { return sameIdentifier(cte, name) })
+}
+
+// nodeFields returns the parts of a parsed node that a walk visits: its
+// exported fields, or the arguments of SAMPLE, which the parser keeps in an
+// unexported field. No other node of the parser hides a part.
+func nodeFields(value reflect.Value) []reflect.Value {
+	if sample, ok := interfaceOf(value).(tree.SampleExpr); ok {
+		columns, _ := sample.GetColumns()
+		return []reflect.Value{reflect.ValueOf(columns)}
+	}
+	fields := make([]reflect.Value, 0, value.NumField())
+	for i := 0; i < value.NumField(); i++ {
+		if value.Type().Field(i).IsExported() {
+			fields = append(fields, value.Field(i))
+		}
+	}
+	return fields
 }
 
 // interfaceOf returns the value as an interface, or nil when reflection may

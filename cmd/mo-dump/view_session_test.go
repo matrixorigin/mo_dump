@@ -94,6 +94,24 @@ func TestShowDumpViewIntoSession(t *testing.T) {
 			wantErr: "view src.v: without database src, its names would bind other objects"},
 		{name: "column_table_cte", create: "CREATE VIEW src.v AS WITH person AS (SELECT 1 AS id) SELECT src.person.id FROM src.person p, person", defaultDatabase: "src",
 			wantErr: "view src.v: without database src, its names would bind other objects"},
+		// An alias hides the name of the table it renames.
+		{name: "column_table_of_other_database_aliased", defaultDatabase: "src",
+			create: "CREATE VIEW src.v AS SELECT src.person.id FROM src.person JOIN other.person AS o ON o.id = src.person.id",
+			want:   "CREATE VIEW v AS SELECT person.id FROM person JOIN other.person AS o ON o.id = person.id"},
+		// The arguments of SAMPLE are names like any other.
+		{name: "sample_column", create: "CREATE VIEW v AS SELECT SAMPLE(src.person.id, 1 ROWS) FROM person", defaultDatabase: "src",
+			want: "CREATE VIEW v AS SELECT SAMPLE(person.id, 1 ROWS) FROM person"},
+		{name: "sample_column_qualified_view", create: "CREATE VIEW src.v AS SELECT SAMPLE(src.person.id, src.person.name, 1 ROWS) FROM person", defaultDatabase: "src",
+			want: "CREATE VIEW v AS SELECT SAMPLE(person.id, person.name, 1 ROWS) FROM person"},
+		{name: "sample_column_alias_of_correlated_block", defaultDatabase: "src",
+			create:  "CREATE VIEW src.v AS SELECT 1 FROM src.person WHERE EXISTS (SELECT SAMPLE(src.person.id, 1 ROWS) FROM other.t AS person)",
+			wantErr: "view src.v: without database src, its names would bind other objects"},
+		// Each argument names its column like a select item: a column by its
+		// name, an expression by its text.
+		{name: "sample_expression", create: "CREATE VIEW v AS SELECT SAMPLE(person.id, src.person.id + 1, 1 ROWS) FROM person", defaultDatabase: "src",
+			wantErr: "view src.v: without database src, a column named after its expression would be renamed"},
+		{name: "sample_expression_alias", create: "CREATE VIEW v AS SELECT SAMPLE(src.person.id + 1, 1 ROWS) AS k FROM person", defaultDatabase: "src",
+			want: "CREATE VIEW v AS SELECT SAMPLE(person.id + 1, 1 ROWS) AS k FROM person"},
 		// The current CTE scope rules read the outer x where the old ones,
 		// with x masked by the later inner declaration, read the table.
 		{name: "cte_masked_named_like_table", defaultDatabase: "src",
@@ -241,6 +259,9 @@ func TestShowDumpViewIntoSession(t *testing.T) {
 		{name: "historical_wrapped_cte_other_database", defaultDatabase: "src",
 			create: "CREATE VIEW src.v AS WITH c AS (WITH q AS (SELECT x FROM other.t {snapshot='history'}) (SELECT x FROM q)) SELECT x FROM c",
 			want:   "CREATE VIEW v AS WITH c AS (WITH q AS (SELECT x FROM other.t {snapshot='history'}) (SELECT x FROM q)) SELECT x FROM c"},
+		{name: "historical_in_sample", defaultDatabase: "src",
+			create:  "CREATE VIEW src.v AS SELECT SAMPLE((SELECT MAX(id) FROM src.person {snapshot='history'}), 1 ROWS) AS m FROM x",
+			wantErr: "view src.v reads person at a snapshot"},
 		{name: "historical_cte_name", defaultDatabase: "src",
 			create: "CREATE VIEW src.v AS WITH person AS (SELECT 1 AS id) SELECT id FROM person {snapshot='history'}",
 			want:   "CREATE VIEW v AS WITH person AS (SELECT 1 AS id) SELECT id FROM person {snapshot='history'}"},
