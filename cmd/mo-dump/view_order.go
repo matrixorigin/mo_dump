@@ -104,6 +104,8 @@ type viewReferenceCollector struct {
 	// bindings, when not nil, records what each relation name binds to, in
 	// walk order.
 	bindings *[]viewBinding
+	// cteTables, when not nil, records the table names bound to a CTE.
+	cteTables map[*tree.TableName]struct{}
 }
 
 // viewBinding is what one relation name of a view binds to: a catalog
@@ -186,6 +188,9 @@ func (c *viewReferenceCollector) walk(value reflect.Value, scope *viewCTEScope) 
 						return fmt.Errorf("empty CTE definition: %s", name)
 					}
 					c.bind(viewBinding{kind: "cte", cte: binding.id})
+					if c.cteTables != nil {
+						c.cteTables[node] = struct{}{}
+					}
 					if !binding.visiting && !binding.done {
 						binding.visiting = true
 						err := c.cteReferences(binding)

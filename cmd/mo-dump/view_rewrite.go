@@ -214,14 +214,11 @@ func sessionViewDDL(view dumpView, analysis viewAnalysis) (string, error) {
 			"so dump this view with a selection from both databases or with its whole database", view.name.database, view.name.name, view.defaultDatabase())
 	}
 	database, lower := view.name.database, analysis.lowerCaseTableNames
-	before, beforeOK := relationBindings(analysis.create, database, analysis)
-	for _, binding := range before {
-		// The session's database holds the current table, not its history
-		// in the snapshot: there the same name may hold other rows or none.
-		if binding.kind == "historical" && sameDatabaseName(binding.database, database, lower) {
-			return "", fmt.Errorf("view %s.%s reads %s at a snapshot, which a selection from one database cannot move to the session's database; "+
-				"dump this view with its whole database", database, view.name.name, binding.name)
-		}
+	// The session's database holds the current table, not its history in
+	// the snapshot: there the same name may hold other rows or none.
+	if name, found := ownSnapshotRead(analysis.create, database, analysis); found {
+		return "", fmt.Errorf("view %s.%s reads %s at a snapshot, which a selection from one database cannot move to the session's database; "+
+			"dump this view with its whole database", database, view.name.name, name)
 	}
 	want := 0
 	if !parseOneView(analysis.create, analysis, func(created *tree.CreateView) bool {
@@ -253,6 +250,7 @@ func sessionViewDDL(view dumpView, analysis viewAnalysis) (string, error) {
 	// the table, but person may name a CTE of the view, and src.dual names
 	// a table where dual is the virtual row source. Every name must bind
 	// as before, with the session's database in place of the view's own.
+	before, beforeOK := relationBindings(analysis.create, database, analysis)
 	after, afterOK := relationBindings(ddl, database, analysis)
 	if !beforeOK || !afterOK || !slices.EqualFunc(before, after, func(a, b viewBinding) bool {
 		return a.kind == b.kind && a.cte == b.cte && a.name == b.name && sameDatabaseName(a.database, b.database, lower)
@@ -278,6 +276,55 @@ func relationBindings(ddl, database string, analysis viewAnalysis) ([]viewBindin
 		return collector.walk(reflect.ValueOf(created.AsSource), nil) == nil
 	})
 	return bindings, ok
+}
+
+// ownSnapshotRead returns a relation of database that the view may read at a
+// snapshot: a name qualified with database, or an unqualified name that the
+// binding walk does not bind to a CTE. Every table name of the definition is
+// looked at, also those of clauses the walk passes over, such as the WITH of
+// a parenthesized CTE body, which the old rules discard and the current ones
+// bind.
+func ownSnapshotRead(ddl, database string, analysis viewAnalysis) (name string, found bool) {
+	parseOneView(ddl, analysis, func(created *tree.CreateView) bool {
+		ctes := make(map[*tree.TableName]struct{})
+		collector := viewReferenceCollector{defaultDatabase: database, refs: make(map[viewName]struct{}), cteTables: ctes}
+		// A failed walk binds fewer names to CTEs, which refuses more.
+		_ = collector.walk(reflect.ValueOf(created.AsSource), nil)
+		var visit func(value reflect.Value)
+		visit = func(value reflect.Value) {
+			if found || !value.IsValid() {
+				return
+			}
+			switch value.Kind() {
+			case reflect.Interface, reflect.Pointer:
+				if value.IsNil() {
+					return
+				}
+				if node, ok := interfaceOf(value).(*tree.TableName); ok && node.AtTsExpr != nil {
+					_, cte := ctes[node]
+					if node.ExplicitSchema && sameDatabaseName(string(node.SchemaName), database, analysis.lowerCaseTableNames) ||
+						!node.ExplicitSchema && !cte {
+						name, found = strings.Clone(string(node.ObjectName)), true
+						return
+					}
+				}
+				visit(value.Elem())
+			case reflect.Struct:
+				for i := 0; i < value.NumField(); i++ {
+					if value.Type().Field(i).IsExported() {
+						visit(value.Field(i))
+					}
+				}
+			case reflect.Slice, reflect.Array:
+				for i := 0; i < value.Len(); i++ {
+					visit(value.Index(i))
+				}
+			}
+		}
+		visit(reflect.ValueOf(created.AsSource))
+		return true
+	})
+	return name, found
 }
 
 // expressionNamesChange reports whether a column that its readers may name

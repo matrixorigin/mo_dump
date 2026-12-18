@@ -230,6 +230,17 @@ func TestShowDumpViewIntoSession(t *testing.T) {
 		{name: "historical_other_database", defaultDatabase: "src",
 			create: "CREATE VIEW src.v AS SELECT x.id FROM other.person {snapshot='history'}, src.x",
 			want:   "CREATE VIEW v AS SELECT x.id FROM other.person {snapshot='history'}, x"},
+		// The old rules discard the WITH of a parenthesized CTE body, which
+		// the current ones bind: its names count as well.
+		{name: "historical_wrapped_cte", defaultDatabase: "src",
+			create:  "CREATE VIEW src.v AS WITH c AS (WITH q AS (SELECT x FROM src.t {snapshot='history'}) (SELECT x FROM q)) SELECT x FROM c",
+			wantErr: "view src.v reads t at a snapshot"},
+		{name: "historical_wrapped_cte_unqualified", defaultDatabase: "src",
+			create:  "CREATE VIEW v AS WITH c AS (WITH q AS (SELECT x FROM t {snapshot='history'}) (SELECT x FROM q)) SELECT x FROM c",
+			wantErr: "view src.v reads t at a snapshot"},
+		{name: "historical_wrapped_cte_other_database", defaultDatabase: "src",
+			create: "CREATE VIEW src.v AS WITH c AS (WITH q AS (SELECT x FROM other.t {snapshot='history'}) (SELECT x FROM q)) SELECT x FROM c",
+			want:   "CREATE VIEW v AS WITH c AS (WITH q AS (SELECT x FROM other.t {snapshot='history'}) (SELECT x FROM q)) SELECT x FROM c"},
 		{name: "historical_cte_name", defaultDatabase: "src",
 			create: "CREATE VIEW src.v AS WITH person AS (SELECT 1 AS id) SELECT id FROM person {snapshot='history'}",
 			want:   "CREATE VIEW v AS WITH person AS (SELECT 1 AS id) SELECT id FROM person {snapshot='history'}"},
