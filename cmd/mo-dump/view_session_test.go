@@ -36,6 +36,8 @@ func TestShowDumpViewIntoSession(t *testing.T) {
 		database      string
 		lower         int64
 		want, wantErr string
+		// current marks a view saved by the current CTE rules.
+		current bool
 	}{
 		{name: "unqualified", create: "CREATE VIEW v AS SELECT id FROM person", defaultDatabase: "src",
 			want: "CREATE VIEW v AS SELECT id FROM person"},
@@ -249,14 +251,15 @@ func TestShowDumpViewIntoSession(t *testing.T) {
 			create: "CREATE VIEW src.v AS SELECT x.id FROM other.person {snapshot='history'}, src.x",
 			want:   "CREATE VIEW v AS SELECT x.id FROM other.person {snapshot='history'}, x"},
 		// The old rules discard the WITH of a parenthesized CTE body, which
-		// the current ones bind: its names count as well.
-		{name: "historical_wrapped_cte", defaultDatabase: "src",
+		// the current ones bind: its names count as well. Only a server with
+		// the current rules saves such a view.
+		{name: "historical_wrapped_cte", defaultDatabase: "src", current: true,
 			create:  "CREATE VIEW src.v AS WITH c AS (WITH q AS (SELECT x FROM src.t {snapshot='history'}) (SELECT x FROM q)) SELECT x FROM c",
 			wantErr: "view src.v reads t at a snapshot"},
-		{name: "historical_wrapped_cte_unqualified", defaultDatabase: "src",
+		{name: "historical_wrapped_cte_unqualified", defaultDatabase: "src", current: true,
 			create:  "CREATE VIEW v AS WITH c AS (WITH q AS (SELECT x FROM t {snapshot='history'}) (SELECT x FROM q)) SELECT x FROM c",
 			wantErr: "view src.v reads t at a snapshot"},
-		{name: "historical_wrapped_cte_other_database", defaultDatabase: "src",
+		{name: "historical_wrapped_cte_other_database", defaultDatabase: "src", current: true,
 			create: "CREATE VIEW src.v AS WITH c AS (WITH q AS (SELECT x FROM other.t {snapshot='history'}) (SELECT x FROM q)) SELECT x FROM c",
 			want:   "CREATE VIEW v AS WITH c AS (WITH q AS (SELECT x FROM other.t {snapshot='history'}) (SELECT x FROM q)) SELECT x FROM c"},
 		{name: "historical_in_sample", defaultDatabase: "src",
@@ -281,6 +284,10 @@ func TestShowDumpViewIntoSession(t *testing.T) {
 			view := dumpView{
 				name: viewName{database, "v"}, create: tt.create, intoSession: true,
 				definition: &viewDefinition{Stmt: tt.create, DefaultDatabase: tt.defaultDatabase, LowerCaseTableNames: &lower},
+			}
+			if tt.current {
+				marker := currentCTEScopeProtocol
+				view.definition.CTEScopeProtocol = &marker
 			}
 			var buf bytes.Buffer
 			err := showDumpView(sinkOver(&buf), view, viewSQLMode{lowerCaseTableNames: 1})

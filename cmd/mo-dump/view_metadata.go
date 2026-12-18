@@ -99,6 +99,9 @@ func showDumpView(out *dumpSink, view dumpView, mode viewSQLMode) error {
 		if database != "" {
 			out.printf("USE %s;\n\n", quoteIdentifier(database))
 		}
+		if analysis.oldRulesChange != "" {
+			out.printf("%s", currentRulesGuard)
+		}
 		out.printf("DROP VIEW IF EXISTS %s.%s;\n", quoteIdentifier(view.name.database), quoteIdentifier(view.name.name))
 		showCreateTable(out, analysis.create, true)
 	}

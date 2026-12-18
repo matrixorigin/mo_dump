@@ -29,6 +29,7 @@ type viewSQLMode struct {
 	ansiQuotes          bool
 	noBackslashEscapes  bool
 	sqlMode             string
+	cteScope            cteScopeGeneration
 }
 
 // The export session supplies catalog identity rules only, never view syntax.
@@ -48,21 +49,26 @@ type viewCTE struct {
 	// id numbers the declarations of one walk in the order they are met.
 	id        int
 	statement tree.Statement
+	ast       *tree.CTE
+	with      *tree.With
 	scope     *viewCTEScope
 	name      string
-	positions map[string]int
+	// The declarations of the same WITH, by name.
+	block     map[string]*viewCTE
 	ordinal   int
 	recursive bool
-	visiting  bool
-	done      bool
+	// Current rules: the enclosing definition this declaration displaced.
+	shadowed *viewCTE
+	visiting bool
+	done     bool
 }
 
 func (c *viewCTE) masked(name string) bool {
 	if c == nil {
 		return false
 	}
-	position, exists := c.positions[name]
-	return exists && position > c.ordinal
+	peer := c.block[name]
+	return peer != nil && peer.ordinal > c.ordinal
 }
 
 // A query block has both lexical declarations and an active binding state.
@@ -71,19 +77,27 @@ type viewCTEScope struct {
 	parent   *viewCTEScope
 	bindings map[string]*viewCTE
 	active   *viewCTE
+	// The CTEs whose bodies enclose this scope, innermost first.
+	owners *viewCTEOwner
 }
 
 func newViewCTEScope(parent *viewCTEScope) *viewCTEScope {
 	scope := &viewCTEScope{parent: parent}
 	// Match NewBindContext: CTE binding children inherit the current local
 	// map and state. Replacing the active state later does not erase parents.
-	if parent != nil && parent.active != nil {
-		scope.bindings = parent.bindings
-		scope.active = parent.active
+	if parent != nil {
+		scope.owners = parent.owners
+		if parent.active != nil {
+			scope.bindings = parent.bindings
+			scope.active = parent.active
+		}
 	}
 	return scope
 }
 
+// lookup resolves an unqualified relation name to a CTE by the old rules, or
+// returns nil for a catalog relation. A name masked by a later declaration of
+// the same WITH is a catalog relation.
 func (s *viewCTEScope) lookup(name string) *viewCTE {
 	for ; s != nil; s = s.parent {
 		if s.active.masked(name) {
@@ -101,6 +115,12 @@ type viewReferenceCollector struct {
 	refs                map[viewName]struct{}
 	usesDefaultDatabase bool
 	pending             []*viewCTE
+	// current binds CTE names by the current server rules, not the old ones.
+	current bool
+	// When set, how each unqualified relation name was bound, and the first
+	// construct whose clauses the two rules apply differently.
+	bound   *viewBindings
+	changed string
 	// bindings, when not nil, records what each relation name binds to, in
 	// walk order.
 	bindings *[]viewBinding
@@ -177,12 +197,19 @@ func (c *viewReferenceCollector) walk(value reflect.Value, scope *viewCTEScope) 
 				return nil
 			}
 			if !node.ExplicitSchema {
-				binding := scope.lookup(name)
-				// A nested WITH may declare the name again: only the
-				// declaration being bound is a reference to itself.
-				if binding != nil && binding == scope.active && !binding.recursive {
-					return fmt.Errorf("nonrecursive CTE %s references itself", name)
+				var binding *viewCTE
+				if c.current {
+					// A nonrecursive CTE is not in scope in its own body.
+					binding = scope.find(name)
+				} else {
+					binding = scope.lookup(name)
+					// A nested WITH may declare the name again: only the
+					// declaration being bound is a reference to itself.
+					if binding != nil && binding == scope.active && !binding.recursive {
+						return fmt.Errorf("nonrecursive CTE %s references itself", name)
+					}
 				}
+				c.bound.add(node, binding)
 				if binding != nil {
 					if binding.statement == nil {
 						return fmt.Errorf("empty CTE definition: %s", name)
@@ -257,6 +284,7 @@ func (c *viewReferenceCollector) cteReferences(binding *viewCTE) error {
 	// context, rather than accumulating every mask from its use site.
 	scope := newViewCTEScope(binding.scope)
 	scope.active = binding
+	scope.owners = &viewCTEOwner{cte: binding, next: scope.owners}
 	var query *tree.Select
 	switch statement := binding.statement.(type) {
 	case *tree.Select:
@@ -266,6 +294,10 @@ func (c *viewReferenceCollector) cteReferences(binding *viewCTE) error {
 	default:
 		return fmt.Errorf("expected query in CTE %s", binding.name)
 	}
+	if c.current {
+		// The current rules bind the whole body, wrappers included.
+		return c.selectInScope(query, scope)
+	}
 	// bindCte calls getSelectTree before binding the body: discarded CTE
 	// entry wrappers contribute neither WITH nor tails. This is distinct
 	// from ordinary bindSelect, which retains its parenthesis-chain tails.
@@ -273,6 +305,9 @@ func (c *viewReferenceCollector) cteReferences(binding *viewCTE) error {
 		paren, ok := query.Select.(*tree.ParenSelect)
 		if !ok {
 			break
+		}
+		if hasQueryClauses(query) {
+			c.change("the old rules drop the clauses around the parenthesized body of CTE " + binding.name)
 		}
 		query = paren.Select
 	}
@@ -284,26 +319,78 @@ func (c *viewReferenceCollector) selectReferences(query *tree.Select, parent *vi
 }
 
 func (c *viewReferenceCollector) selectInScope(query *tree.Select, scope *viewCTEScope) error {
-	// bindSelect strips this entire parenthesis chain in one BindContext.
-	// All tails therefore see the final block's WITH, not the scope that
-	// happened to be active before entering a ParenSelect child.
 	var layers []*tree.Select
 	for {
 		layers = append(layers, query)
-		if query.With != nil {
-			// A later WITH replaces this block's local declarations; it
-			// does not turn the previous local declarations into a parent.
-			scope = c.viewScopeForWith(query, scope)
-		}
 		paren, ok := query.Select.(*tree.ParenSelect)
 		if !ok {
 			break
 		}
 		query = paren.Select
 	}
-	if err := c.walk(reflect.ValueOf(query.Select), scope); err != nil {
+	c.noteLayerClauses(layers)
+	return c.layersInScope(layers, scope, false)
+}
+
+// layersInScope binds a chain of parenthesized queries, outermost first.
+// bindSelect strips the chain in one BindContext: the clauses of every layer
+// see the WITH of every layer, not the scope that happened to be active
+// before entering a ParenSelect child. The current rules do so too unless
+// they compose the chain into pages (pagedLayers): then the clauses of a
+// layer see only the WITH of that layer and of the layers around it. moved
+// marks a first layer whose WITH and clauses a page around the chain has
+// already bound.
+func (c *viewReferenceCollector) layersInScope(layers []*tree.Select, scope *viewCTEScope, moved bool) error {
+	own := layers
+	if moved {
+		own = layers[1:]
+	}
+	if !c.current || !pagedLayers(layers, moved) {
+		for _, layer := range own {
+			if layer.With != nil {
+				// A later WITH replaces this block's local declarations; it
+				// does not turn the previous local declarations into a parent.
+				scope = c.viewScopeForWith(layer, scope)
+			}
+		}
+		if err := c.walk(reflect.ValueOf(layers[len(layers)-1].Select), scope); err != nil {
+			return err
+		}
+		return c.layerClauses(own, scope)
+	}
+	first := slices.IndexFunc(own, func(layer *tree.Select) bool { return layer.With != nil })
+	// The pages outside the first WITH see none of the chain's CTEs.
+	if err := c.layerClauses(own[:first], scope); err != nil {
 		return err
 	}
+	scope = c.viewScopeForWith(own[first], scope)
+	next := first + 1
+	for next < len(own) && own[next].With == nil {
+		next++
+	}
+	if err := c.layerClauses(own[first:next], scope); err != nil {
+		return err
+	}
+	if next == len(own) {
+		return c.walk(reflect.ValueOf(own[len(own)-1].Select), scope)
+	}
+	// The planner binds the chain from the next WITH inward as a query of
+	// its own. When that layer has pages and layers inside it, its WITH and
+	// its clauses move to a page around them.
+	rest := own[next:]
+	inner := len(rest) > 1 && (len(rest[0].OrderBy) > 0 || rest[0].Limit != nil)
+	if inner {
+		scope = c.viewScopeForWith(rest[0], scope)
+		if err := c.layerClauses(rest[:1], scope); err != nil {
+			return err
+		}
+	}
+	return c.layersInScope(rest, scope, inner)
+}
+
+// layerClauses binds the clauses of each layer other than its WITH and its
+// query: ORDER BY, LIMIT and the like.
+func (c *viewReferenceCollector) layerClauses(layers []*tree.Select, scope *viewCTEScope) error {
 	for _, layer := range layers {
 		if err := c.children(reflect.ValueOf(layer), scope, "With", "Select"); err != nil {
 			return err
@@ -313,22 +400,31 @@ func (c *viewReferenceCollector) selectInScope(query *tree.Select, scope *viewCT
 }
 
 func (c *viewReferenceCollector) viewScopeForWith(query *tree.Select, scope *viewCTEScope) *viewCTEScope {
-	bindings := make(map[string]*viewCTE, len(query.With.CTEs))
-	positions := make(map[string]int, len(query.With.CTEs))
+	block := make(map[string]*viewCTE, len(query.With.CTEs))
+	declared := make([]*viewCTE, 0, len(query.With.CTEs))
 	for i, cte := range query.With.CTEs {
-		positions[string(cte.Name.Alias)] = i
+		name := string(cte.Name.Alias)
+		block[name] = &viewCTE{
+			statement: cte.Stmt, ast: cte, with: query.With, name: name,
+			block: block, ordinal: i, recursive: query.With.IsRecursive,
+		}
+		declared = append(declared, block[name])
+	}
+	// The old rules replace this block's visible declarations. The current
+	// rules merge them over the enclosing ones and remember what each
+	// declaration displaced.
+	bindings := block
+	if c.current {
+		bindings = mergeViewCTEs(scope, declared)
 	}
 	scope.bindings = bindings
-	for i, cte := range query.With.CTEs {
-		// Match newCTEDeclarationContext: retain this block's local map
-		// and active state, but detach the declaration from this block.
-		declaration := &viewCTEScope{parent: scope.parent, bindings: bindings, active: scope.active}
-		name := string(cte.Name.Alias)
-		bindings[name] = &viewCTE{
-			id: len(c.pending), statement: cte.Stmt, scope: declaration, name: name,
-			positions: positions, ordinal: i, recursive: query.With.IsRecursive,
-		}
-		c.pending = append(c.pending, bindings[name])
+	// Match newCTEDeclarationContext: retain this block's local map
+	// and active state, but detach the declaration from this block.
+	declaration := &viewCTEScope{parent: scope.parent, bindings: bindings, active: scope.active, owners: scope.owners}
+	for _, binding := range declared {
+		binding.scope = declaration
+		binding.id = len(c.pending)
+		c.pending = append(c.pending, binding)
 	}
 	return scope
 }
