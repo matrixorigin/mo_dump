@@ -376,7 +376,7 @@ func TestDumpViewDependencies(t *testing.T) {
 			}
 			var err error
 			output := captureIdentifierOutput(t, func() { err = runDumpDataOverStdout(t, &opt, context.Background()) })
-			if mode == "ordered" || mode == "nested forward shadow" || mode == "ansi quoted" {
+			if mode == "ordered" || mode == "ansi quoted" {
 				require.NoError(t, err)
 				require.Contains(t, output, "DROP VIEW IF EXISTS `d`."+quoteIdentifier(parentName)+";\n"+parent+";")
 				require.Contains(t, output, "DROP VIEW IF EXISTS `d`.`a_child`;\n"+child+";")
@@ -387,6 +387,11 @@ func TestDumpViewDependencies(t *testing.T) {
 				require.Error(t, err)
 				if mode == "mode error" {
 					require.ErrorIs(t, err, injected)
+				}
+				if mode == "nested forward shadow" {
+					// Saved without a CTE scope marker, the old rules read the
+					// view p where the current ones read the outer CTE p.
+					require.ErrorContains(t, err, "p reads a table or view by the old rules and a CTE by the current ones")
 				}
 				// The dump preamble (fk preset + sql_mode pin for
 				// matrixorigin/matrixone#30587) is emitted before any
