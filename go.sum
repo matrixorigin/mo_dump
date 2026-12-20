@@ -281,8 +281,8 @@ github.com/matrixorigin/goetty/v2 v2.0.0-20260811155919-8edc32ac370a h1:D8kXjySD
 github.com/matrixorigin/goetty/v2 v2.0.0-20260811155919-8edc32ac370a/go.mod h1:OwIBpVwRW1HjF/Jhc2Av3UvG2NygMg+bdqGxZaqwhU0=
 github.com/matrixorigin/gosigar v0.14.3-0.20241204071856-40aab500bfac h1:KRPOwOcSZRfWT7w8mr7BmFLoFB75ljgqjkg47xkN/Pc=
 github.com/matrixorigin/gosigar v0.14.3-0.20241204071856-40aab500bfac/go.mod h1:iXRIGg2tLnu7LBdpqzyQfGDEidKCfWcCMS0WKyPWoMs=
-github.com/matrixorigin/matrixone v0.7.1-0.20261215074816-923e81ad36a0 h1:CNDN+JdJCCJLMiF9pCiI388PPDg+m6A0u2a58KJjcBQ=
-github.com/matrixorigin/matrixone v0.7.1-0.20261215074816-923e81ad36a0/go.mod h1:wEdtTr4lvziHVjyawStV9fr8yJVkJ8HDbS90gringa8=
+github.com/matrixorigin/matrixone v0.7.1-0.20261220204758-84548b25c567 h1:u4TEsLROU26vlyfr03GXWKRDxBeZxAtjZqKUvK3s+5g=
+github.com/matrixorigin/matrixone v0.7.1-0.20261220204758-84548b25c567/go.mod h1:VaIQSpR1yDFlRHVqYmRpGKqTfZwtC1Z0JRrrG24J4ss=
 github.com/mattn/go-colorable v0.1.2/go.mod h1:U0ppj6V5qS13XJ6of8GYAs25YV2eR4EVcfRqFIhoBtE=
 github.com/mattn/go-colorable v0.1.8/go.mod h1:u6P/XSegPjTcexA+o6vUJrdnUu04hMope9wVRipJSqc=
 github.com/mattn/go-colorable v0.1.11/go.mod h1:u5H1YNBxpqRaxsYJYSkiCWKzEfiAb1Gb520KVy5xxl4=

@@ -43,6 +43,18 @@ func TestViewReferencesGraphTable(t *testing.T) {
 			[]viewName{{"db", "g"}, {"db", "w"}}},
 		{"joined", "SELECT * FROM other.t JOIN GRAPH_TABLE(g MATCH (p IS person) COLUMNS (p.id AS id)) AS x ON true",
 			[]viewName{{"db", "g"}, {"other", "t"}}},
+		// Patterns of later MatrixOne versions: edges without a label, the
+		// short form of an edge, several paths, quantifiers, and a path
+		// variable read by PATH_LENGTH. Labels, variables and quantifiers
+		// name no relation.
+		{"unlabeled_edge", "SELECT * FROM GRAPH_TABLE(g MATCH (a IS person)-[e]->(b) COLUMNS (b.id AS id))", []viewName{{"db", "g"}}},
+		{"abbreviated_edge", "SELECT * FROM GRAPH_TABLE(g MATCH (a IS person)->(b)<-(c) COLUMNS (c.id AS id))", []viewName{{"db", "g"}}},
+		{"several_paths", "SELECT * FROM GRAPH_TABLE(g MATCH (a IS person)->(m), (m)<-(b IS person WHERE b.id IN (SELECT id FROM other.w)) COLUMNS (m.id AS id))",
+			[]viewName{{"db", "g"}, {"other", "w"}}},
+		{"bounded_quantifier", "SELECT * FROM GRAPH_TABLE(g MATCH (a IS person)-[e IS knows WHERE e.since > (SELECT min(y) FROM w)]->{1,3}(b IS person) COLUMNS (b.id AS id))",
+			[]viewName{{"db", "g"}, {"db", "w"}}},
+		{"path_length", "SELECT * FROM GRAPH_TABLE(g MATCH p = (a IS person)-[IS knows]->{1,3}(b IS person) COLUMNS (b.id AS id, PATH_LENGTH(p) AS n))",
+			[]viewName{{"db", "g"}}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			analysis, err := analyzeDumpView(context.Background(),
