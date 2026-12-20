@@ -234,6 +234,35 @@ func TestShowDumpViewIntoSession(t *testing.T) {
 		{name: "expression_column_name_derived_listed", defaultDatabase: "src",
 			create: "CREATE VIEW src.v AS SELECT n FROM (SELECT src.person.id + 1 FROM src.person) AS d(n)",
 			want:   "CREATE VIEW v AS SELECT n FROM (SELECT person.id + 1 FROM person) AS d(n)"},
+		// The list of a recursive CTE may name only its first columns: the
+		// others keep their expressions as names.
+		{name: "expression_column_name_recursive_partly_listed", defaultDatabase: "src",
+			create: "CREATE VIEW src.v AS WITH RECURSIVE c(n) AS (SELECT 1, src.person.id + 1 FROM src.person UNION ALL SELECT n + 1, 1 FROM c WHERE n < 1) " +
+				"SELECT c.`src.person.id + 1` AS v FROM c",
+			wantErr: "a column named after its expression would be renamed"},
+		{name: "expression_column_name_recursive_star", defaultDatabase: "src",
+			create: "CREATE VIEW src.v AS WITH RECURSIVE c(a, b) AS (SELECT other.t.*, src.person.id + 1 FROM other.t, src.person UNION ALL SELECT a, b, 1 FROM c WHERE a < 1) " +
+				"SELECT a FROM c",
+			wantErr: "a column named after its expression would be renamed"},
+		{name: "expression_column_name_recursive_listed", defaultDatabase: "src",
+			create: "CREATE VIEW src.v AS WITH RECURSIVE c(n, m) AS (SELECT 1, src.person.id + 1 FROM src.person UNION ALL SELECT n + 1, 1 FROM c WHERE n < 1) SELECT m FROM c",
+			want:   "CREATE VIEW v AS WITH RECURSIVE c(n, m) AS (SELECT 1, person.id + 1 FROM person UNION ALL SELECT n + 1, 1 FROM c WHERE n < 1) SELECT m FROM c"},
+		{name: "expression_column_name_recursive_listed_part", defaultDatabase: "src",
+			create: "CREATE VIEW src.v AS WITH RECURSIVE c(n) AS (SELECT src.person.id + 1, 1 AS m FROM src.person UNION ALL SELECT n + 1, 1 FROM c WHERE n < 1) SELECT n FROM c",
+			want:   "CREATE VIEW v AS WITH RECURSIVE c(n) AS (SELECT person.id + 1, 1 AS m FROM person UNION ALL SELECT n + 1, 1 FROM c WHERE n < 1) SELECT n FROM c"},
+		// database.table.* names the database as well.
+		{name: "star_qualified", defaultDatabase: "src",
+			create: "CREATE VIEW src.v AS SELECT src.person.* FROM src.person",
+			want:   "CREATE VIEW v AS SELECT person.* FROM person"},
+		{name: "star_qualified_unused_cte", defaultDatabase: "src",
+			create: "CREATE VIEW src.v AS WITH unused AS (SELECT src.person.* FROM src.person) SELECT 1 AS n",
+			want:   "CREATE VIEW v AS WITH unused AS (SELECT person.* FROM person) SELECT 1 AS n"},
+		{name: "star_of_table", defaultDatabase: "src",
+			create: "CREATE VIEW src.v AS SELECT person.*, o.* FROM src.person, other.src AS o",
+			want:   "CREATE VIEW v AS SELECT person.*, o.* FROM person, other.src AS o"},
+		{name: "star_qualified_shadowed", defaultDatabase: "src",
+			create:  "CREATE VIEW src.v AS SELECT src.person.* FROM src.person, other.t AS person",
+			wantErr: "its names would bind other objects"},
 		// The session's database holds the current table, not the history
 		// that a snapshot of the view's own database holds.
 		{name: "historical_qualified", defaultDatabase: "src",
@@ -265,6 +294,21 @@ func TestShowDumpViewIntoSession(t *testing.T) {
 		{name: "historical_cte_name", defaultDatabase: "src",
 			create: "CREATE VIEW src.v AS WITH person AS (SELECT 1 AS id) SELECT id FROM person {snapshot='history'}",
 			want:   "CREATE VIEW v AS WITH person AS (SELECT 1 AS id) SELECT id FROM person {snapshot='history'}"},
+		// Unqualified DUAL is a virtual row source without a history, and
+		// src.dual a table.
+		{name: "historical_dual", defaultDatabase: "src",
+			create: "CREATE VIEW src.v AS SELECT 1 AS n FROM dual {snapshot='history'}",
+			want:   "CREATE VIEW v AS SELECT 1 AS n FROM dual {snapshot='history'}"},
+		{name: "historical_table_dual", defaultDatabase: "src",
+			create:  "CREATE VIEW src.v AS SELECT 1 AS n FROM src.dual {snapshot='history'}",
+			wantErr: "view src.v reads dual at a snapshot"},
+		// A CTE read only by another CTE that nothing reads is still a CTE.
+		{name: "historical_cte_name_unused", defaultDatabase: "src",
+			create: "CREATE VIEW src.v AS WITH a AS (SELECT 1 AS x), b AS (SELECT x FROM a {snapshot='history'}) SELECT 1 AS n",
+			want:   "CREATE VIEW v AS WITH a AS (SELECT 1 AS x), b AS (SELECT x FROM a {snapshot='history'}) SELECT 1 AS n"},
+		{name: "historical_unused_cte_table", defaultDatabase: "src",
+			create:  "CREATE VIEW src.v AS WITH b AS (SELECT id FROM person {snapshot='history'}) SELECT 1 AS n",
+			wantErr: "view src.v reads person at a snapshot"},
 		{name: "cte_named_otherwise", create: "CREATE VIEW src.v AS WITH c AS (SELECT 42 AS id) SELECT c.id FROM src.person, c", defaultDatabase: "src",
 			want: "CREATE VIEW v AS WITH c AS (SELECT 42 AS id) SELECT c.id FROM person, c"},
 		{name: "other_default", create: "CREATE VIEW src.v AS SELECT id FROM person", defaultDatabase: "other",
@@ -398,4 +442,47 @@ func TestViewLegacyJSONTableIdentifier(t *testing.T) {
 	_, err := analyzeDumpView(context.Background(),
 		dumpView{name: viewName{"db", "v"}, create: "CREATE VIEW v AS SELECT FROM json_table"}, viewSQLMode{lowerCaseTableNames: 1})
 	require.Error(t, err)
+}
+
+// Servers before JSON_TABLE support also accepted a SQL function of that name.
+// No spelling of a call to it parses today, quoted or not, so the dump keeps
+// it as persisted: only such a server can restore the view.
+func TestViewLegacyJSONTableFunction(t *testing.T) {
+	for _, tt := range []struct {
+		name, create, want string
+		refs               []viewName
+	}{
+		{name: "call", create: "CREATE VIEW v AS SELECT json_table(id) AS x FROM t", refs: []viewName{{"src", "t"}}},
+		{name: "spelling_and_space", create: "CREATE VIEW v AS SELECT Json_Table (id), JSON_TABLE(1) FROM t", refs: []viewName{{"src", "t"}}},
+		{name: "after_comma_and_alias", create: "CREATE VIEW v AS SELECT id, json_table(id) json_table FROM t WHERE json_table(id, 'a') > 0",
+			want: "CREATE VIEW v AS SELECT id, json_table(id) `json_table` FROM t WHERE json_table(id, 'a') > 0", refs: []viewName{{"src", "t"}}},
+		{name: "beside_names", create: "CREATE VIEW v AS WITH json_table (a) AS (SELECT json_table(id) FROM t) SELECT a FROM json_table",
+			want: "CREATE VIEW v AS WITH `json_table` (a) AS (SELECT json_table(id) FROM t) SELECT a FROM `json_table`", refs: []viewName{{"src", "t"}}},
+		{name: "beside_table_function", create: "CREATE VIEW v AS SELECT json_table(j.x) FROM JSON_TABLE('[1]', '$[*]' COLUMNS (x INT PATH '$')) AS j"},
+		{name: "nested", create: "CREATE VIEW v AS SELECT json_table(json_table(id)) FROM t ORDER BY (SELECT json_table(1))", refs: []viewName{{"src", "t"}}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			want := tt.want
+			if want == "" {
+				want = tt.create
+			}
+			for _, intoSession := range []bool{false, true} {
+				view := dumpView{name: viewName{"src", "v"}, create: tt.create, intoSession: intoSession}
+				analysis, err := analyzeDumpView(context.Background(), view, viewSQLMode{lowerCaseTableNames: 1})
+				require.NoError(t, err)
+				require.Len(t, analysis.references, len(tt.refs))
+				for _, ref := range tt.refs {
+					require.Contains(t, analysis.references, ref)
+				}
+				var buf bytes.Buffer
+				require.NoError(t, showDumpView(sinkOver(&buf), view, viewSQLMode{lowerCaseTableNames: 1}))
+				require.Contains(t, buf.String(), "\n"+want+";")
+			}
+		})
+	}
+	// The call moves into the session's database with the names around it.
+	view := dumpView{name: viewName{"src", "v"}, create: "CREATE VIEW src.v AS SELECT json_table(src.t.id) AS x FROM src.t", intoSession: true}
+	var buf bytes.Buffer
+	require.NoError(t, showDumpView(sinkOver(&buf), view, viewSQLMode{lowerCaseTableNames: 1}))
+	require.Contains(t, buf.String(), "\nCREATE VIEW v AS SELECT json_table(t.id) AS x FROM t;")
 }
