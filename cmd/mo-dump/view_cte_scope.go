@@ -254,14 +254,14 @@ func (c *viewReferenceCollector) noteLayerClauses(layers []*tree.Select) {
 // sortJoinsLimit reports whether the current rules apply a sort that stands
 // outside the limit of the innermost query in that query, before its limit,
 // as the old rules do (ownLimitCompose in ordinaryPaginationWrap). They put a
-// page between the two when the sort stands outside an empty layer around the
-// first WITH, and when another WITH comes in between. A sort with a subquery
-// also keeps its own page when the subquery names one of the query's CTEs;
-// every such sort is taken to do so.
+// page between the two when another WITH comes in between, and when the sort
+// stands outside an empty layer around the first WITH that is not on the
+// innermost query. A sort with a subquery also keeps its own page when the
+// subquery names one of the query's CTEs; every such sort is taken to do so.
 func sortJoinsLimit(layers []*tree.Select, orderAt, limitAt int) bool {
 	last := len(layers) - 1
 	first := slices.IndexFunc(layers, func(layer *tree.Select) bool { return layer.With != nil })
-	if limitAt != last || orderAt < first-1 {
+	if limitAt != last || (orderAt < first-1 && first != last) {
 		return false
 	}
 	for i := first + 1; i < last; i++ {
@@ -324,10 +324,16 @@ func pagedLayers(layers []*tree.Select, moved bool) bool {
 		}
 	}
 	paged := func(layer *tree.Select) bool { return len(layer.OrderBy) > 0 || layer.Limit != nil }
-	pages := 0
-	for i, layer := range layers[:first] {
-		if paged(layer) && (!moved || i > 0) {
+	pages, sortedBySubquery := 0, false
+	count := func(layer *tree.Select) {
+		if paged(layer) {
 			pages++
+			sortedBySubquery = sortedBySubquery || holdsSubquery(reflect.ValueOf(layer.OrderBy))
+		}
+	}
+	for i, layer := range layers[:first] {
+		if !moved || i > 0 {
+			count(layer)
 		}
 	}
 	for i := first; i < last; i++ {
@@ -335,14 +341,17 @@ func pagedLayers(layers []*tree.Select, moved bool) bool {
 		if layer.TimeWindow != nil || layer.RankOption != nil || layer.SelectLockInfo != nil || layer.Ep != nil || layer.IntoVars != nil {
 			return false
 		}
-		if paged(layer) {
-			pages++
-		}
+		count(layer)
 		if layer.With != nil && i > first {
 			return pages > 0
 		}
 	}
-	return pages > 1 || (pages == 1 && paged(layers[last]))
+	// A single page around a query without clauses of its own binds as one
+	// block, unless its ORDER BY has a subquery: since MatrixOne 81e4b33bb2
+	// a subquery that names one of the chain's CTEs keeps the page, and
+	// reads what the name means outside the chain. Taking every such page
+	// as kept binds the names alike.
+	return pages > 1 || (pages == 1 && (paged(layers[last]) || sortedBySubquery))
 }
 
 func (c *viewReferenceCollector) change(reason string) {
