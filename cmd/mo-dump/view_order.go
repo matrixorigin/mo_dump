@@ -359,7 +359,7 @@ func queryLayers(query *tree.Select) []*tree.Select {
 func (c *viewReferenceCollector) bodyInScope(query *tree.Select, scope *viewCTEScope) error {
 	layers := queryLayers(query)
 	c.noteLayerClauses(layers)
-	if composedFrom(layers, 0, 0) {
+	if composedFrom(layers, 0, 0, false) {
 		return c.pagesInScope(layers, scope, 0)
 	}
 	return c.layersInScope(layers, scope, false)

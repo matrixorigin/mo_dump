@@ -34,8 +34,8 @@ import (
 // The expected relations are the dependencies MatrixOne recorded for each
 // view in database d, where z_source, s, t, q, p, a, b, target, x, y, z and
 // c are tables: `current` from a server with the current CTE rules (main
-// 948840543b, every view stamped cte_scope_protocol 1), `old` from a server
-// before them (3164bef512, no marker). An old view that the current rules
+// 56b26e5467 of 2026-12-20, every view stamped cte_scope_protocol 1), `old`
+// from a server before them (3164bef512, no marker). An old view that the current rules
 // bind differently must be refused, since CREATE VIEW at restore applies the
 // current rules. oldErr "-" marks syntax the old server did not accept.
 // Restoring a current view on a server with the old rules is the same
@@ -79,9 +79,9 @@ func TestViewCTEScopeMatchesServer(t *testing.T) {
 			current: []string{"s"}, old: []string{"s"}},
 		{name: "own_with_paging_deep", query: "WITH a AS (SELECT x FROM s) ((SELECT x FROM a LIMIT 1)) ORDER BY x",
 			current: []string{"s"}, old: []string{"s"}},
-		// Same relations, different rows: here the current rules limit first.
 		{name: "paren_with_paging_empty_layer", query: "((WITH a AS (SELECT x FROM s) SELECT x FROM a LIMIT 2)) ORDER BY x",
-			current: []string{"s"}, oldErr: "the old rules merge the ORDER BY and LIMIT clauses of a parenthesized WITH query into one"},
+			current: []string{"s"}, old: []string{"s"}},
+		// Same relations, different rows: here the current rules limit first.
 		// A sort that the two rules may apply in different scopes.
 		{name: "paren_with_paging_subquery", query: "(WITH a AS (SELECT x FROM s) SELECT x FROM a LIMIT 2) ORDER BY (SELECT max(x) FROM a)",
 			current: []string{"s", "a"}, oldErr: "the old rules merge the ORDER BY and LIMIT clauses of a parenthesized WITH query into one"},
@@ -117,8 +117,22 @@ func TestViewCTEScopeMatchesServer(t *testing.T) {
 		{name: "masked_in_derived", query: "WITH s AS (SELECT 9 AS x) SELECT * FROM (WITH a AS (SELECT * FROM (SELECT x FROM s) d), s AS (SELECT 1 AS x) SELECT * FROM a) w",
 			oldErr: "s reads a table or view by the old rules and a CTE by the current ones"},
 		{name: "unused_cte", query: "WITH c AS (SELECT x FROM s) SELECT 1 AS x"},
-		{name: "outer_order_reads_cte", query: "(WITH a AS (SELECT x FROM s) SELECT x FROM a) ORDER BY (SELECT max(x) FROM a)",
-			current: []string{"s"}, old: []string{"s"}},
+		// A sort whose subquery names a CTE of the query reads the table,
+		// since MatrixOne 81e4b33bb2, also on a single page.
+		{name: "outer_order_reads_table", query: "(WITH a AS (SELECT x FROM s) SELECT x FROM a) ORDER BY (SELECT max(x) FROM a)",
+			current: []string{"s", "a"}, oldErr: "a reads a CTE by the old rules and a table or view by the current ones"},
+		{name: "outer_order_nested_subquery", query: "(WITH t AS (SELECT 7 AS x) SELECT x FROM t) ORDER BY (SELECT max(x) FROM s WHERE x IN (SELECT x FROM t))",
+			current: []string{"s", "t"}, oldErr: "t reads a CTE by the old rules and a table or view by the current ones"},
+		{name: "outer_order_shielded", query: "(WITH t AS (SELECT 7 AS x) SELECT x FROM t) ORDER BY (WITH t AS (SELECT 3 AS x) SELECT max(x) FROM t)",
+			oldErr: "-"},
+		{name: "outer_order_outer_cte", query: "WITH t AS (SELECT 5 AS x) SELECT * FROM ((WITH t AS (SELECT 7 AS x) SELECT x FROM t) ORDER BY (SELECT max(x) FROM t)) w",
+			oldErr: "t reads another declaration of that CTE by the current rules"},
+		// The ORDER BY of the WITH's own layer sees its CTEs, and the next
+		// WITH inward keeps its own.
+		{name: "own_order_reads_cte", query: "WITH t AS (SELECT 7 AS x) (SELECT x FROM t) ORDER BY (SELECT max(x) FROM t)",
+			old: []string{}},
+		{name: "own_order_inner_with", query: "WITH t AS (SELECT 7 AS x) (WITH u AS (SELECT 1 AS x) SELECT x FROM u) ORDER BY (SELECT max(x) FROM u)",
+			current: []string{"u"}, oldErr: "u reads a CTE by the old rules and a table or view by the current ones"},
 		// When the current rules compose a WITH query into pages, the clauses
 		// of each layer see only the WITH of that layer and the layers around
 		// it: t in the outer ORDER BY reads the table, not the inner CTE. The
@@ -135,9 +149,8 @@ func TestViewCTEScopeMatchesServer(t *testing.T) {
 			current: []string{"t"}, oldErr: "the old rules drop the clauses around the parenthesized body of CTE c"},
 		// The body of a CTE is composed from its outermost layer on: a WITH
 		// around a parenthesized query makes even one ORDER BY outside it a
-		// page, which reads the table t. As a query of its own the same
-		// chain stays one block, where it reads the CTE. The old server did
-		// not accept these queries.
+		// page, which reads the table t. The old server did not accept these
+		// queries.
 		{name: "body_page_union", query: "WITH c AS ((WITH t AS (SELECT 7 AS x) (SELECT 1 AS x UNION ALL SELECT 2 AS x)) ORDER BY x * (SELECT max(x) FROM t)) SELECT x FROM c",
 			current: []string{"t"}, oldErr: "-"},
 		{name: "body_page_union_deeper", query: "WITH c AS (((WITH t AS (SELECT 7 AS x) (SELECT 1 AS x UNION ALL SELECT 2 AS x))) ORDER BY x * (SELECT max(x) FROM t)) SELECT x FROM c",
@@ -152,9 +165,19 @@ func TestViewCTEScopeMatchesServer(t *testing.T) {
 			oldErr: "-"},
 		{name: "body_without_page", query: "WITH c AS ((WITH t AS (SELECT 7 AS x) (SELECT x FROM t))) SELECT x FROM c", oldErr: "-"},
 		{name: "body_innermost_with", query: "WITH c AS ((WITH t AS (SELECT 7 AS x) SELECT 1 AS x UNION ALL SELECT 2 AS x) ORDER BY x * (SELECT max(x) FROM t)) SELECT x FROM c",
+			current: []string{"t"}, oldErr: "the old rules drop the clauses around the parenthesized body of CTE c"},
+		// A single ORDER BY whose subquery names a CTE of the query is a page
+		// of its own, outside parentheses around the WITH too.
+		{name: "outer_order_paren_reads_table", query: "(WITH t AS (SELECT 7 AS x) (SELECT x FROM t)) ORDER BY (SELECT max(x) FROM t)",
+			current: []string{"t"}, oldErr: "-"},
+		{name: "paren_with_paging_empty_layer_apart", query: "((WITH a AS (SELECT x FROM s) (SELECT x FROM a LIMIT 2))) ORDER BY x",
+			current: []string{"s"}, oldErr: "-"},
+		{name: "body_order_reads_table", query: "WITH c AS ((WITH t AS (SELECT 7 AS x) SELECT x FROM t) ORDER BY (SELECT max(x) FROM t)) SELECT x FROM c",
+			current: []string{"t"}, oldErr: "the old rules drop the clauses around the parenthesized body of CTE c"},
+		{name: "body_own_order_reads_cte", query: "WITH c AS (WITH t AS (SELECT 7 AS x) (SELECT x FROM t) ORDER BY (SELECT max(x) FROM t)) SELECT x FROM c",
 			oldErr: "the old rules drop the clauses around the parenthesized body of CTE c"},
 		{name: "query_page_union", query: "(WITH t AS (SELECT 7 AS x) (SELECT 1 AS x UNION ALL SELECT 2 AS x)) ORDER BY x * (SELECT max(x) FROM t)",
-			oldErr: "-"},
+			current: []string{"t"}, oldErr: "-"},
 		// A WITH inside the first one stops the descent: its layer and the
 		// layers inside it are bound apart, the layer's own pages around
 		// them, so its ORDER BY sees t but not u.
@@ -162,10 +185,10 @@ func TestViewCTEScopeMatchesServer(t *testing.T) {
 			current: []string{"u"}, oldErr: "u reads a CTE by the old rules and a table or view by the current ones"},
 		{name: "page_inner_with_stops", query: "WITH a AS (SELECT 1 AS z) ((WITH t AS (SELECT 1 AS k) (WITH u AS (SELECT 7 AS x) SELECT 1 AS x UNION ALL SELECT 2 AS x) ORDER BY x * (SELECT max(x) FROM u)))",
 			current: []string{"u"}, oldErr: "-"},
-		// The pages of that moved layer are not counted again: inside it, one
-		// ORDER BY over a WITH query without pages binds as one block.
+		// Inside that moved layer, a single ORDER BY around a WITH query is a
+		// page of its own too, since its subquery names the inner CTE.
 		{name: "page_moved_layer_inner_block", query: "WITH a AS (SELECT 1 AS z) (WITH t AS (SELECT 1 AS k) ((WITH u AS (SELECT 7 AS x) SELECT 1 AS x UNION ALL SELECT 2 AS x) ORDER BY x * (SELECT max(x) FROM u)) ORDER BY x) LIMIT 1",
-			oldErr: "-"},
+			current: []string{"u"}, oldErr: "-"},
 		{name: "sibling_earlier", query: "WITH a AS (SELECT x FROM s), b AS (SELECT x FROM a) SELECT * FROM b",
 			current: []string{"s"}, old: []string{"s"}},
 		{name: "inner_with_reads_outer", query: "WITH a AS (SELECT x FROM s) SELECT * FROM (WITH b AS (SELECT x FROM a) SELECT * FROM b) w",
@@ -279,7 +302,8 @@ func TestCurrentRulesGuard(t *testing.T) {
 		{name: "same_bindings", views: []dumpView{same}},
 		{name: "order_then_limit", views: []dumpView{view("v", "(WITH a AS (SELECT 2 AS x UNION ALL SELECT 1 AS x) SELECT x FROM a ORDER BY x DESC) LIMIT 1")}},
 		{name: "limit_then_order", views: []dumpView{view("v", "(WITH a AS (SELECT 2 AS x UNION ALL SELECT 1 AS x) SELECT x FROM a LIMIT 1) ORDER BY x DESC")}},
-		{name: "limit_then_order_apart", views: []dumpView{view("v", "((WITH a AS (SELECT 2 AS x UNION ALL SELECT 1 AS x) SELECT x FROM a LIMIT 1)) ORDER BY x DESC")}, guarded: true},
+		{name: "limit_then_order_around", views: []dumpView{view("v", "((WITH a AS (SELECT 2 AS x UNION ALL SELECT 1 AS x) SELECT x FROM a LIMIT 1)) ORDER BY x DESC")}},
+		{name: "two_orders", views: []dumpView{view("v", "(WITH a AS (SELECT 2 AS x UNION ALL SELECT 1 AS x) SELECT x FROM a ORDER BY x LIMIT 1) ORDER BY x DESC")}, guarded: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var buf bytes.Buffer
@@ -491,10 +515,11 @@ func TestCurrentRulesGuardReadsNoCurrentRelation(t *testing.T) {
 
 // The reviewed CTE body into the session's database: its ORDER BY reads the
 // table t of the default database, so the view cannot follow when that is
-// another one, nor when the read is historical. As a query of its own the
-// same chain reads its CTE, and the view follows.
+// another one, nor when the read is historical. Where the ORDER BY is on the
+// layer of the WITH, it reads its CTE, and the view follows.
 func TestCTEBodyPagesIntoSession(t *testing.T) {
 	const chain = "(WITH t AS (SELECT 7 AS n) (SELECT 1 AS x UNION ALL SELECT 2 AS x)) ORDER BY x * (SELECT MAX(n) FROM t%s)"
+	const ownLayer = "WITH t AS (SELECT 7 AS n) (SELECT 1 AS x UNION ALL SELECT 2 AS x) ORDER BY x * (SELECT MAX(n) FROM t%s)"
 	marker := currentCTEScopeProtocol
 	for _, tt := range []struct {
 		name, query, snapshot, defaultDatabase, wantErr string
@@ -503,8 +528,8 @@ func TestCTEBodyPagesIntoSession(t *testing.T) {
 			wantErr: "view owned.v resolves unqualified names in database tpch"},
 		{name: "historical", query: "WITH c AS (" + chain + ") SELECT x FROM c", snapshot: " {snapshot='history'}", defaultDatabase: "owned",
 			wantErr: "view owned.v reads t at a snapshot"},
-		{name: "query_other_default", query: chain, defaultDatabase: "tpch"},
-		{name: "query_historical", query: chain, snapshot: " {snapshot='history'}", defaultDatabase: "owned"},
+		{name: "own_layer_other_default", query: "WITH c AS (" + ownLayer + ") SELECT x FROM c", defaultDatabase: "tpch"},
+		{name: "own_layer_historical", query: "WITH c AS (" + ownLayer + ") SELECT x FROM c", snapshot: " {snapshot='history'}", defaultDatabase: "owned"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			query := fmt.Sprintf(tt.query, tt.snapshot)

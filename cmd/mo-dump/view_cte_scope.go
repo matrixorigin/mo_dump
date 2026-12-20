@@ -254,14 +254,14 @@ func (c *viewReferenceCollector) noteLayerClauses(layers []*tree.Select) {
 // sortJoinsLimit reports whether the current rules apply a sort that stands
 // outside the limit of the innermost query in that query, before its limit,
 // as the old rules do (ownLimitCompose in ordinaryPaginationWrap). They put a
-// page between the two when the sort stands outside an empty layer around the
-// first WITH, and when another WITH comes in between. A sort with a subquery
-// also keeps its own page when the subquery names one of the query's CTEs;
-// every such sort is taken to do so.
+// page between the two when another WITH comes in between, and when the sort
+// stands outside an empty layer around the first WITH that is not on the
+// innermost query. A sort with a subquery also keeps its own page when the
+// subquery names one of the query's CTEs; every such sort is taken to do so.
 func sortJoinsLimit(layers []*tree.Select, orderAt, limitAt int) bool {
 	last := len(layers) - 1
 	first := slices.IndexFunc(layers, func(layer *tree.Select) bool { return layer.With != nil })
-	if limitAt != last || orderAt < first-1 {
+	if limitAt != last || (orderAt < first-1 && first != last) {
 		return false
 	}
 	for i := first + 1; i < last; i++ {
@@ -323,34 +323,47 @@ func pagedLayers(layers []*tree.Select, moved bool) bool {
 			return false
 		}
 	}
-	pages := 0
+	pages, sorted := 0, false
 	for i, layer := range layers[:first] {
-		if pagedLayer(layer) && (!moved || i > 0) {
-			pages++
+		if !moved || i > 0 {
+			pages, sorted = countPage(layer, pages, sorted)
 		}
 	}
-	return composedFrom(layers, first, pages)
+	return composedFrom(layers, first, pages, sorted)
 }
 
 func pagedLayer(layer *tree.Select) bool { return len(layer.OrderBy) > 0 || layer.Limit != nil }
 
+// countPage counts a layer with an ORDER BY or a LIMIT, and notes whether
+// such an ORDER BY has a subquery.
+func countPage(layer *tree.Select, pages int, sorted bool) (int, bool) {
+	if !pagedLayer(layer) {
+		return pages, sorted
+	}
+	return pages + 1, sorted || holdsSubquery(reflect.ValueOf(layer.OrderBy))
+}
+
 // composedFrom reports whether ordinaryPaginationWrap composes the layers
-// from first inward, with pages more around them.
-func composedFrom(layers []*tree.Select, first, pages int) bool {
+// from first inward, with pages more around them, sorted when one of those
+// has an ORDER BY with a subquery.
+func composedFrom(layers []*tree.Select, first, pages int, sorted bool) bool {
 	last := len(layers) - 1
 	for i := first; i < last; i++ {
 		layer := layers[i]
 		if layer.TimeWindow != nil || layer.RankOption != nil || layer.SelectLockInfo != nil || layer.Ep != nil || layer.IntoVars != nil {
 			return false
 		}
-		if pagedLayer(layer) {
-			pages++
-		}
+		pages, sorted = countPage(layer, pages, sorted)
 		if layer.With != nil && i > first {
 			return pages > 0
 		}
 	}
-	return pages > 1 || (pages == 1 && pagedLayer(layers[last]))
+	// A single page around a query without clauses of its own binds as one
+	// block, unless its ORDER BY has a subquery: since MatrixOne 81e4b33bb2
+	// a subquery that names one of the chain's CTEs keeps the page, and
+	// reads what the name means outside the chain. Taking every such page
+	// as kept binds the names alike.
+	return pages > 1 || (pages == 1 && (pagedLayer(layers[last]) || sorted))
 }
 
 func (c *viewReferenceCollector) change(reason string) {
