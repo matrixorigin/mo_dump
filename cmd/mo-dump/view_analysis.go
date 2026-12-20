@@ -36,6 +36,9 @@ type viewAnalysis struct {
 	// the current ones differently; empty when it binds the view the same.
 	oldRulesChange      string
 	lowerCaseTableNames int64
+	// The placeholders in create for calls of a function that the current
+	// parser cannot read, each with the word it stands for (restoredDDL).
+	legacyCalls map[string]string
 }
 
 func analyzeView(ctx context.Context, database, ddl string, mode viewSQLMode) (viewAnalysis, error) {
@@ -46,17 +49,18 @@ func analyzeView(ctx context.Context, database, ddl string, mode viewSQLMode) (v
 	if mode.noBackslashEscapes {
 		sqlMode += ",NO_BACKSLASH_ESCAPES"
 	}
+	var legacyCalls map[string]string
 	statements, err := mysql.ParseWithSQLMode(ctx, ddl, mode.lowerCaseTableNames, sqlMode)
 	if err != nil {
-		quoted, changed := quoteJSONTableIdentifiers(ddl, sqlMode)
+		rewritten, calls, changed := legacyJSONTableDDL(ctx, ddl, sqlMode, mode.lowerCaseTableNames)
 		if !changed {
 			return viewAnalysis{}, err
 		}
 		var retryErr error
-		if statements, retryErr = mysql.ParseWithSQLMode(ctx, quoted, mode.lowerCaseTableNames, sqlMode); retryErr != nil {
+		if statements, retryErr = mysql.ParseWithSQLMode(ctx, rewritten, mode.lowerCaseTableNames, sqlMode); retryErr != nil {
 			return viewAnalysis{}, err
 		}
-		ddl = quoted
+		ddl, legacyCalls = rewritten, calls
 	}
 	defer func() {
 		for _, statement := range statements {
@@ -103,24 +107,13 @@ func analyzeView(ctx context.Context, database, ddl string, mode viewSQLMode) (v
 	collector.bound = nil
 	analysis := viewAnalysis{
 		references: collector.refs, usesDefaultDatabase: collector.usesDefaultDatabase, create: ddl,
-		sqlMode: sqlMode, lowerCaseTableNames: mode.lowerCaseTableNames, oldRulesChange: oldRules,
+		sqlMode: sqlMode, lowerCaseTableNames: mode.lowerCaseTableNames, oldRulesChange: oldRules, legacyCalls: legacyCalls,
 	}
 	// Required expansion finishes first. Optional prerequisites can improve
 	// portability to older eager binders, but never invalidate a lazy view.
 	collector.refs = make(map[viewName]struct{})
-	for i := 0; i < len(collector.pending); i++ {
-		binding := collector.pending[i]
-		if binding.done {
-			continue
-		}
-		binding.visiting = true
-		err := collector.cteReferences(binding)
-		binding.visiting = false
-		binding.done = true
-		if err != nil {
-			collector.refs = nil
-			break
-		}
+	if err := collector.unreadCTEs(); err != nil {
+		collector.refs = nil
 	}
 	analysis.advisory = collector.refs
 	return analysis, nil

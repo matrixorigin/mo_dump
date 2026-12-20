@@ -91,7 +91,7 @@ func showDumpView(out *dumpSink, view dumpView, mode viewSQLMode) error {
 			out.printf("%s", currentRulesGuard)
 		}
 		out.printf("DROP VIEW IF EXISTS %s;\n", quoteIdentifier(view.name.name))
-		showCreateTable(out, create, true)
+		showCreateTable(out, analysis.restoredDDL(create), true)
 	} else {
 		// An unused saved default is not a prerequisite. Select the owner even
 		// for legacy empty defaults, so unqualified CREATE targets remain stable.
@@ -106,7 +106,7 @@ func showDumpView(out *dumpSink, view dumpView, mode viewSQLMode) error {
 			out.printf("%s", currentRulesGuard)
 		}
 		out.printf("DROP VIEW IF EXISTS %s.%s;\n", quoteIdentifier(view.name.database), quoteIdentifier(view.name.name))
-		showCreateTable(out, analysis.create, true)
+		showCreateTable(out, analysis.restoredDDL(analysis.create), true)
 	}
 	if view.definition != nil {
 		out.printf("SET SESSION sql_mode = @modump_saved_sql_mode;\n")

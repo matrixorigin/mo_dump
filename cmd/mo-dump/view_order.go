@@ -274,6 +274,24 @@ func (c *viewReferenceCollector) children(value reflect.Value, scope *viewCTESco
 	return nil
 }
 
+// unreadCTEs walks the CTEs that the completed walk of the view did not read.
+func (c *viewReferenceCollector) unreadCTEs() error {
+	for i := 0; i < len(c.pending); i++ {
+		binding := c.pending[i]
+		if binding.done {
+			continue
+		}
+		binding.visiting = true
+		err := c.cteReferences(binding)
+		binding.visiting = false
+		binding.done = true
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (c *viewReferenceCollector) cteReferences(binding *viewCTE) error {
 	// bindCte replaces the active state on a child of the declaration
 	// context, rather than accumulating every mask from its use site.

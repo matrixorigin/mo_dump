@@ -81,8 +81,8 @@ func strippedColumnTableShadowed(created *tree.CreateView, database string, lowe
 			}
 			switch node := interfaceOf(value).(type) {
 			case *tree.UnresolvedName:
-				if node.NumParts >= 3 && sameDatabaseName(node.CStrParts[2].Origin(), database, lowerCaseTableNames) {
-					shadowed = slices.ContainsFunc(relations, func(name string) bool { return sameIdentifier(name, node.CStrParts[1].Origin()) })
+				if qualifier, table, ok := columnQualifiers(node); ok && sameDatabaseName(qualifier, database, lowerCaseTableNames) {
+					shadowed = slices.ContainsFunc(relations, func(name string) bool { return sameIdentifier(name, table) })
 				}
 				return
 			case *tree.Select:

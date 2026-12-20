@@ -54,34 +54,101 @@ func scanViewTokens(ddl string, sqlMode string) ([]viewToken, bool) {
 	}
 }
 
-// quoteJSONTableIdentifiers quotes json_table where it names a relation or a
-// column. Servers before JSON_TABLE support accepted it unquoted, and persisted
-// such views as written; the current parser reserves the word and reads it
-// only as JSON_TABLE( ... ). The quoted name binds the same object on both.
-func quoteJSONTableIdentifiers(ddl string, sqlMode string) (string, bool) {
+// legacyJSONTableDDL rewrites a statement of a server before JSON_TABLE
+// support for the current parser, which reserves json_table and reads it only
+// as JSON_TABLE( ... ). Where the word names a relation or a column it is
+// quoted: the quoted name binds the same object on both. Where it calls a SQL
+// function of that name, no spelling parses today. There a placeholder takes
+// its place, and calls maps each placeholder to the word it stands for.
+func legacyJSONTableDDL(ctx context.Context, ddl, sqlMode string, lowerCaseTableNames int64) (rewritten string, calls map[string]string, ok bool) {
 	tokens, ok := scanViewTokens(ddl, sqlMode)
 	if !ok {
-		return ddl, false
+		return ddl, nil, false
 	}
-	var out strings.Builder
-	last := 0
-	for i, token := range tokens {
-		if token.id != mysql.JSON_TABLE || jsonTableCall(tokens, i) {
-			continue
+	prefix := "modump_json_table_"
+	for strings.Contains(strings.ToLower(ddl), prefix) {
+		prefix += "_"
+	}
+	rewrite := func(replace func(placeholder, word string) string) (string, bool) {
+		var out strings.Builder
+		last, count := 0, 0
+		for i, token := range tokens {
+			if token.id != mysql.JSON_TABLE || jsonTableCall(tokens, i) {
+				continue
+			}
+			word := ddl[token.start:token.end]
+			if !strings.EqualFold(word, "json_table") {
+				return ddl, false
+			}
+			out.WriteString(ddl[last:token.start])
+			// The suffix keeps one placeholder from being part of another.
+			out.WriteString(replace(fmt.Sprintf("%s%d_", prefix, count), word))
+			last = token.end
+			count++
 		}
-		word := ddl[token.start:token.end]
-		if !strings.EqualFold(word, "json_table") {
-			return ddl, false
+		out.WriteString(ddl[last:])
+		return out.String(), count > 0
+	}
+	// An ordinary identifier parses in every position the word may take;
+	// the parsed statement then tells the calls from the names.
+	probe, ok := rewrite(func(placeholder, _ string) string { return placeholder })
+	if !ok {
+		return ddl, nil, false
+	}
+	statements, err := mysql.ParseWithSQLMode(ctx, probe, lowerCaseTableNames, sqlMode)
+	if err != nil {
+		return ddl, nil, false
+	}
+	called := make(map[string]bool)
+	for _, statement := range statements {
+		calledFunctions(reflect.ValueOf(statement), called)
+		statement.Free()
+	}
+	calls = make(map[string]string)
+	rewritten, ok = rewrite(func(placeholder, word string) string {
+		if called[placeholder] {
+			calls[placeholder] = word
+			return placeholder
 		}
-		out.WriteString(ddl[last:token.start])
-		out.WriteString(quoteIdentifier(word))
-		last = token.end
+		return quoteIdentifier(word)
+	})
+	return rewritten, calls, ok
+}
+
+// calledFunctions collects the names of the functions a parsed node calls.
+func calledFunctions(value reflect.Value, names map[string]bool) {
+	if !value.IsValid() {
+		return
 	}
-	if last == 0 {
-		return ddl, false
+	switch value.Kind() {
+	case reflect.Interface, reflect.Pointer:
+		if value.IsNil() {
+			return
+		}
+		if call, ok := interfaceOf(value).(*tree.FuncExpr); ok {
+			if name, ok := call.Func.FunctionReference.(*tree.UnresolvedName); ok && name.CStrParts[0] != nil {
+				names[strings.Clone(name.CStrParts[0].Origin())] = true
+			}
+		}
+		calledFunctions(value.Elem(), names)
+	case reflect.Struct:
+		for _, field := range nodeFields(value) {
+			calledFunctions(field, names)
+		}
+	case reflect.Slice, reflect.Array:
+		for i := 0; i < value.Len(); i++ {
+			calledFunctions(value.Index(i), names)
+		}
 	}
-	out.WriteString(ddl[last:])
-	return out.String(), true
+}
+
+// restoredDDL returns a statement as the dump writes it: the placeholders of
+// legacyJSONTableDDL become the persisted function name again.
+func (analysis viewAnalysis) restoredDDL(ddl string) string {
+	for placeholder, word := range analysis.legacyCalls {
+		ddl = strings.ReplaceAll(ddl, placeholder, word)
+	}
+	return ddl
 }
 
 // jsonTableCall reports whether the json_table token at i opens a
@@ -143,8 +210,23 @@ func withoutDatabase(ddl, sqlMode, database string, lowerCaseTableNames int64) (
 	return out.String(), removed, true
 }
 
+// columnQualifiers returns the database and the table of a column given as
+// database.table.column, or of database.table.*.
+func columnQualifiers(name *tree.UnresolvedName) (database, table string, ok bool) {
+	// The parts run backwards from the column, and a star is not a part.
+	at := 1
+	if name.Star {
+		at = 0
+	}
+	if name.NumParts < at+2 {
+		return "", "", false
+	}
+	return name.CStrParts[at+1].Origin(), name.CStrParts[at].Origin(), true
+}
+
 // databaseQualifiers counts the names in a statement that name database:
-// relations, the view itself, and columns given as db.table.column.
+// relations, the view itself, and columns given as db.table.column or
+// db.table.*.
 func databaseQualifiers(value reflect.Value, database string, lowerCaseTableNames int64) int {
 	if !value.IsValid() {
 		return 0
@@ -161,7 +243,7 @@ func databaseQualifiers(value reflect.Value, database string, lowerCaseTableName
 					return 1 + databaseQualifiers(reflect.ValueOf(node.AtTsExpr), database, lowerCaseTableNames)
 				}
 			case *tree.UnresolvedName:
-				if node.NumParts >= 3 && sameDatabaseName(node.CStrParts[2].Origin(), database, lowerCaseTableNames) {
+				if qualifier, _, ok := columnQualifiers(node); ok && sameDatabaseName(qualifier, database, lowerCaseTableNames) {
 					return 1
 				}
 				return 0
@@ -289,18 +371,20 @@ func relationBindings(ddl, database string, analysis viewAnalysis, current bool)
 }
 
 // ownSnapshotRead returns a relation of database that the view may read at a
-// snapshot: a name qualified with database, or an unqualified name that the
-// binding walk does not bind to a CTE. Every table name of the definition is
-// looked at, also those of clauses the walk passes over. The walk follows
-// the current CTE rules: by the analysis, the old rules bind the names of
-// the view the same, or a guard keeps the view from servers with the old
-// rules.
+// snapshot: a name qualified with database, or an unqualified name other than
+// DUAL that the binding walk does not bind to a CTE. Every table name of the
+// definition is looked at, also those of CTEs that nothing reads and of
+// clauses the walk passes over. The walk follows the current CTE rules: by
+// the analysis, the old rules bind the names of the view the same, or a
+// guard keeps the view from servers with the old rules.
 func ownSnapshotRead(ddl, database string, analysis viewAnalysis) (name string, found bool) {
 	parseOneView(ddl, analysis, func(created *tree.CreateView) bool {
 		bound := &viewBindings{ctes: make(map[*tree.TableName]*tree.CTE)}
 		collector := viewReferenceCollector{defaultDatabase: database, refs: make(map[viewName]struct{}), current: true, bound: bound}
 		// A failed walk binds fewer names to CTEs, which refuses more.
-		_ = collector.walk(reflect.ValueOf(created.AsSource), nil)
+		if collector.walk(reflect.ValueOf(created.AsSource), nil) == nil {
+			_ = collector.unreadCTEs()
+		}
 		var visit func(value reflect.Value)
 		visit = func(value reflect.Value) {
 			if found || !value.IsValid() {
@@ -312,9 +396,11 @@ func ownSnapshotRead(ddl, database string, analysis viewAnalysis) (name string, 
 					return
 				}
 				if node, ok := interfaceOf(value).(*tree.TableName); ok && node.AtTsExpr != nil {
-					cte := bound.ctes[node] != nil
+					// Like the server binder, unqualified DUAL is a virtual
+					// row source, whatever snapshot it is given.
+					virtual := bound.ctes[node] != nil || string(node.ObjectName) == "dual"
 					if node.ExplicitSchema && sameDatabaseName(string(node.SchemaName), database, analysis.lowerCaseTableNames) ||
-						!node.ExplicitSchema && !cte {
+						!node.ExplicitSchema && !virtual {
 						name, found = strings.Clone(string(node.ObjectName)), true
 						return
 					}
@@ -342,10 +428,21 @@ func ownSnapshotRead(ddl, database string, analysis viewAnalysis) (name string, 
 // expression as written: src.person.id + 1 would become person.id + 1. Its
 // readers see the names of the columns of the view, of derived tables and of
 // CTEs, which name a set operation after its first query, unless a column
-// list names them all; the names of other subqueries are not seen.
+// list names them; the names of other subqueries are not seen.
 func expressionNamesChange(created *tree.CreateView, database string, lowerCaseTableNames int64) bool {
-	var visit func(value reflect.Value, seen bool) bool
-	visit = func(value reflect.Value, seen bool) bool {
+	const unseen = -1
+	// listed returns the first position a column list leaves unnamed. The
+	// server takes a list only when it names every column, except for a
+	// recursive CTE.
+	listed := func(columns int) int {
+		if columns > 0 {
+			return unseen
+		}
+		return 0
+	}
+	// Readers see the names of the columns from position from on.
+	var visit func(value reflect.Value, from int) bool
+	visit = func(value reflect.Value, from int) bool {
 		if !value.IsValid() {
 			return false
 		}
@@ -356,49 +453,79 @@ func expressionNamesChange(created *tree.CreateView, database string, lowerCaseT
 			}
 			switch node := interfaceOf(value).(type) {
 			case *tree.Subquery:
-				return visit(reflect.ValueOf(node.Select), false)
+				return visit(reflect.ValueOf(node.Select), unseen)
 			case *tree.AliasedTableExpr:
 				// A query in the FROM clause is a derived table.
-				return visit(reflect.ValueOf(node.Expr), len(node.As.Cols) == 0)
-			case *tree.CTE:
-				return visit(reflect.ValueOf(node.Stmt), len(node.Name.Cols) == 0)
-			case *tree.UnionClause:
-				// A set operation is named after its first query.
-				return visit(reflect.ValueOf(node.Left), seen) || visit(reflect.ValueOf(node.Right), false)
-			}
-			return visit(value.Elem(), seen)
-		case reflect.Struct:
-			// A query's select items are values, not pointers.
-			if item, ok := interfaceOf(value).(tree.SelectExpr); ok {
-				// SAMPLE returns a column for each argument, named like a
-				// select item of its own.
-				named := tree.Exprs{item.Expr}
-				if sample, ok := item.Expr.(*tree.SampleExpr); ok {
-					named, _ = sample.GetColumns()
-				}
-				for _, expr := range named {
-					if _, column := expr.(*tree.UnresolvedName); seen && !column && (item.As == nil || item.As.Empty()) &&
-						databaseQualifiers(reflect.ValueOf(expr), database, lowerCaseTableNames) > 0 {
+				return visit(reflect.ValueOf(node.Expr), listed(len(node.As.Cols)))
+			case *tree.With:
+				for _, cte := range node.CTEs {
+					first := listed(len(cte.Name.Cols))
+					if node.IsRecursive {
+						first = len(cte.Name.Cols)
+					}
+					if visit(reflect.ValueOf(cte.Stmt), first) {
 						return true
 					}
 				}
-				return visit(reflect.ValueOf(item.Expr), false)
+				return false
+			case *tree.UnionClause:
+				// A set operation is named after its first query.
+				return visit(reflect.ValueOf(node.Left), from) || visit(reflect.ValueOf(node.Right), unseen)
 			}
+			return visit(value.Elem(), from)
+		case reflect.Struct:
 			for _, field := range nodeFields(value) {
-				if visit(field, seen) {
+				if visit(field, from) {
 					return true
 				}
 			}
 		case reflect.Slice, reflect.Array:
+			if items, ok := interfaceOf(value).(tree.SelectExprs); ok {
+				return itemNamesChange(items, from, database, lowerCaseTableNames) ||
+					slices.ContainsFunc(items, func(item tree.SelectExpr) bool { return visit(reflect.ValueOf(item.Expr), unseen) })
+			}
 			for i := 0; i < value.Len(); i++ {
-				if visit(value.Index(i), seen) {
+				if visit(value.Index(i), from) {
 					return true
 				}
 			}
 		}
 		return false
 	}
-	return visit(reflect.ValueOf(created.AsSource), len(created.ColNames) == 0)
+	return visit(reflect.ValueOf(created.AsSource), listed(len(created.ColNames)))
+}
+
+// itemNamesChange reports whether a select item from position from on, or
+// none when from is negative, is named after an expression that holds a
+// database qualifier.
+func itemNamesChange(items tree.SelectExprs, from int, database string, lowerCaseTableNames int64) bool {
+	if from < 0 {
+		return false
+	}
+	position := 0
+	for _, item := range items {
+		// SAMPLE returns a column for each argument, named like a select
+		// item of its own.
+		named := tree.Exprs{item.Expr}
+		if sample, ok := item.Expr.(*tree.SampleExpr); ok {
+			named, _ = sample.GetColumns()
+		}
+		for _, expr := range named {
+			column, isColumn := expr.(*tree.UnresolvedName)
+			_, isStar := expr.(tree.UnqualifiedStar)
+			if isStar || isColumn && column.Star {
+				// How many columns a star returns is not known here: those
+				// after it may be past the end of the list.
+				from = 0
+			}
+			if position >= from && !isColumn && (item.As == nil || item.As.Empty()) &&
+				databaseQualifiers(reflect.ValueOf(expr), database, lowerCaseTableNames) > 0 {
+				return true
+			}
+			position++
+		}
+	}
+	return false
 }
 
 // sameDatabaseName compares a persisted default database with the catalog
