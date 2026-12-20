@@ -19,6 +19,7 @@ import (
 	"context"
 	"database/sql/driver"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -132,6 +133,28 @@ func TestViewCTEScopeMatchesServer(t *testing.T) {
 			oldErr: "the old rules merge the ORDER BY and LIMIT clauses of a parenthesized WITH query into one"},
 		{name: "page_in_cte_body", query: "WITH c AS ((WITH t AS (SELECT 7 AS x) SELECT 1 AS x UNION ALL SELECT 2 AS x LIMIT 2) ORDER BY x * (SELECT max(x) FROM t) LIMIT 1) SELECT x FROM c",
 			current: []string{"t"}, oldErr: "the old rules drop the clauses around the parenthesized body of CTE c"},
+		// The body of a CTE is composed from its outermost layer on: a WITH
+		// around a parenthesized query makes even one ORDER BY outside it a
+		// page, which reads the table t. As a query of its own the same
+		// chain stays one block, where it reads the CTE. The old server did
+		// not accept these queries.
+		{name: "body_page_union", query: "WITH c AS ((WITH t AS (SELECT 7 AS x) (SELECT 1 AS x UNION ALL SELECT 2 AS x)) ORDER BY x * (SELECT max(x) FROM t)) SELECT x FROM c",
+			current: []string{"t"}, oldErr: "-"},
+		{name: "body_page_union_deeper", query: "WITH c AS (((WITH t AS (SELECT 7 AS x) (SELECT 1 AS x UNION ALL SELECT 2 AS x))) ORDER BY x * (SELECT max(x) FROM t)) SELECT x FROM c",
+			current: []string{"t"}, oldErr: "-"},
+		{name: "body_page_limit_between", query: "WITH c AS (((WITH t AS (SELECT 7 AS x) (SELECT 1 AS x UNION ALL SELECT 2 AS x)) LIMIT 5) ORDER BY x * (SELECT max(x) FROM t)) SELECT x FROM c",
+			current: []string{"t"}, oldErr: "-"},
+		{name: "body_page_recursive_word", query: "WITH RECURSIVE c AS ((WITH t AS (SELECT 7 AS x) (SELECT 1 AS x UNION ALL SELECT 2 AS x)) ORDER BY x * (SELECT max(x) FROM t)) SELECT x FROM c",
+			current: []string{"t"}, oldErr: "-"},
+		{name: "body_page_second_with", query: "WITH c AS (WITH k AS (SELECT 1 AS z) (WITH t AS (SELECT 7 AS x) (SELECT 1 AS x UNION ALL SELECT 2 AS x)) ORDER BY x * (SELECT max(x) FROM t)) SELECT x FROM c",
+			current: []string{"t"}, oldErr: "-"},
+		{name: "body_page_moves_own_with", query: "WITH c AS ((WITH t AS (SELECT 7 AS x) (SELECT 1 AS x UNION ALL SELECT 2 AS x) ORDER BY x * (SELECT max(x) FROM t))) SELECT x FROM c",
+			oldErr: "-"},
+		{name: "body_without_page", query: "WITH c AS ((WITH t AS (SELECT 7 AS x) (SELECT x FROM t))) SELECT x FROM c", oldErr: "-"},
+		{name: "body_innermost_with", query: "WITH c AS ((WITH t AS (SELECT 7 AS x) SELECT 1 AS x UNION ALL SELECT 2 AS x) ORDER BY x * (SELECT max(x) FROM t)) SELECT x FROM c",
+			oldErr: "the old rules drop the clauses around the parenthesized body of CTE c"},
+		{name: "query_page_union", query: "(WITH t AS (SELECT 7 AS x) (SELECT 1 AS x UNION ALL SELECT 2 AS x)) ORDER BY x * (SELECT max(x) FROM t)",
+			oldErr: "-"},
 		// A WITH inside the first one stops the descent: its layer and the
 		// layers inside it are bound apart, the layer's own pages around
 		// them, so its ORDER BY sees t but not u.
@@ -463,5 +486,40 @@ func TestCurrentRulesGuardReadsNoCurrentRelation(t *testing.T) {
 		} else {
 			require.Equal(t, 1, historical, "the old rules fall through to the catalog at timestamp 1")
 		}
+	}
+}
+
+// The reviewed CTE body into the session's database: its ORDER BY reads the
+// table t of the default database, so the view cannot follow when that is
+// another one, nor when the read is historical. As a query of its own the
+// same chain reads its CTE, and the view follows.
+func TestCTEBodyPagesIntoSession(t *testing.T) {
+	const chain = "(WITH t AS (SELECT 7 AS n) (SELECT 1 AS x UNION ALL SELECT 2 AS x)) ORDER BY x * (SELECT MAX(n) FROM t%s)"
+	marker := currentCTEScopeProtocol
+	for _, tt := range []struct {
+		name, query, snapshot, defaultDatabase, wantErr string
+	}{
+		{name: "other_default", query: "WITH c AS (" + chain + ") SELECT x FROM c", defaultDatabase: "tpch",
+			wantErr: "view owned.v resolves unqualified names in database tpch"},
+		{name: "historical", query: "WITH c AS (" + chain + ") SELECT x FROM c", snapshot: " {snapshot='history'}", defaultDatabase: "owned",
+			wantErr: "view owned.v reads t at a snapshot"},
+		{name: "query_other_default", query: chain, defaultDatabase: "tpch"},
+		{name: "query_historical", query: chain, snapshot: " {snapshot='history'}", defaultDatabase: "owned"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			query := fmt.Sprintf(tt.query, tt.snapshot)
+			definition := viewDefinition{Stmt: "CREATE VIEW owned.v AS " + query, DefaultDatabase: tt.defaultDatabase, CTEScopeProtocol: &marker}
+			view := dumpView{name: viewName{"owned", "v"}, create: definition.Stmt, definition: &definition, intoSession: true}
+			mode := viewSQLMode{lowerCaseTableNames: 1}
+			err := checkSessionViews(context.Background(), []dumpView{view}, mode)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			var buf bytes.Buffer
+			require.NoError(t, showDumpView(sinkOver(&buf), view, mode))
+			require.Contains(t, buf.String(), "CREATE VIEW v AS "+query+";")
+		})
 	}
 }

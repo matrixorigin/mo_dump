@@ -323,26 +323,34 @@ func pagedLayers(layers []*tree.Select, moved bool) bool {
 			return false
 		}
 	}
-	paged := func(layer *tree.Select) bool { return len(layer.OrderBy) > 0 || layer.Limit != nil }
 	pages := 0
 	for i, layer := range layers[:first] {
-		if paged(layer) && (!moved || i > 0) {
+		if pagedLayer(layer) && (!moved || i > 0) {
 			pages++
 		}
 	}
+	return composedFrom(layers, first, pages)
+}
+
+func pagedLayer(layer *tree.Select) bool { return len(layer.OrderBy) > 0 || layer.Limit != nil }
+
+// composedFrom reports whether ordinaryPaginationWrap composes the layers
+// from first inward, with pages more around them.
+func composedFrom(layers []*tree.Select, first, pages int) bool {
+	last := len(layers) - 1
 	for i := first; i < last; i++ {
 		layer := layers[i]
 		if layer.TimeWindow != nil || layer.RankOption != nil || layer.SelectLockInfo != nil || layer.Ep != nil || layer.IntoVars != nil {
 			return false
 		}
-		if paged(layer) {
+		if pagedLayer(layer) {
 			pages++
 		}
 		if layer.With != nil && i > first {
 			return pages > 0
 		}
 	}
-	return pages > 1 || (pages == 1 && paged(layers[last]))
+	return pages > 1 || (pages == 1 && pagedLayer(layers[last]))
 }
 
 func (c *viewReferenceCollector) change(reason string) {

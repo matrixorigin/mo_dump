@@ -309,7 +309,7 @@ func (c *viewReferenceCollector) cteReferences(binding *viewCTE) error {
 	}
 	if c.current {
 		// The current rules bind the whole body, wrappers included.
-		return c.selectInScope(query, scope)
+		return c.bodyInScope(query, scope)
 	}
 	// bindCte calls getSelectTree before binding the body: discarded CTE
 	// entry wrappers contribute neither WITH nor tails. This is distinct
@@ -332,16 +332,36 @@ func (c *viewReferenceCollector) selectReferences(query *tree.Select, parent *vi
 }
 
 func (c *viewReferenceCollector) selectInScope(query *tree.Select, scope *viewCTEScope) error {
-	var layers []*tree.Select
+	layers := queryLayers(query)
+	c.noteLayerClauses(layers)
+	return c.layersInScope(layers, scope, false)
+}
+
+// queryLayers lists a chain of parenthesized queries, outermost first.
+func queryLayers(query *tree.Select) []*tree.Select {
+	layers := []*tree.Select{query}
 	for {
-		layers = append(layers, query)
 		paren, ok := query.Select.(*tree.ParenSelect)
 		if !ok {
-			break
+			return layers
 		}
 		query = paren.Select
+		layers = append(layers, query)
 	}
+}
+
+// bodyInScope binds a CTE body by the current rules. bindCte offers the body
+// to ordinaryPaginationWrap from its outermost layer on, where bindSelect
+// starts at the first WITH (pagedLayers). A WITH below that layer, around a
+// parenthesized query, then counts as a second one: it stops the descent, so
+// even a single ORDER BY or LIMIT around it becomes a page, which does not
+// see its CTEs. A body without such pages is bound like any other query.
+func (c *viewReferenceCollector) bodyInScope(query *tree.Select, scope *viewCTEScope) error {
+	layers := queryLayers(query)
 	c.noteLayerClauses(layers)
+	if composedFrom(layers, 0, 0) {
+		return c.pagesInScope(layers, scope, 0)
+	}
 	return c.layersInScope(layers, scope, false)
 }
 
@@ -371,12 +391,20 @@ func (c *viewReferenceCollector) layersInScope(layers []*tree.Select, scope *vie
 		}
 		return c.layerClauses(own, scope)
 	}
-	first := slices.IndexFunc(own, func(layer *tree.Select) bool { return layer.With != nil })
+	return c.pagesInScope(own, scope, slices.IndexFunc(own, func(layer *tree.Select) bool { return layer.With != nil }))
+}
+
+// pagesInScope binds a chain that the current rules compose into pages. first
+// is the layer the composition starts at; only a CTE body may start at one
+// without a WITH.
+func (c *viewReferenceCollector) pagesInScope(own []*tree.Select, scope *viewCTEScope, first int) error {
 	// The pages outside the first WITH see none of the chain's CTEs.
 	if err := c.layerClauses(own[:first], scope); err != nil {
 		return err
 	}
-	scope = c.viewScopeForWith(own[first], scope)
+	if own[first].With != nil {
+		scope = c.viewScopeForWith(own[first], scope)
+	}
 	next := first + 1
 	for next < len(own) && own[next].With == nil {
 		next++
