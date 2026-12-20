@@ -17,13 +17,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql/driver"
+	"encoding/json"
 	"reflect"
 	"strings"
 	"testing"
 
+	sqlmock "github.com/DATA-DOG/go-sqlmock"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
-
+	"github.com/matrixorigin/mo_dump/internal/catalog"
 	"github.com/stretchr/testify/require"
 )
 
@@ -66,9 +69,21 @@ func TestViewCTEScopeMatchesServer(t *testing.T) {
 			current: []string{"q"}, old: []string{"q"}},
 		{name: "wrapper_order_subquery", query: "WITH c AS ((SELECT x FROM s) ORDER BY (SELECT max(x) FROM target)) SELECT * FROM c",
 			current: []string{"s", "target"}, oldErr: "the old rules drop the clauses around the parenthesized body of CTE c"},
-		// Same relations, different rows: LIMIT then ORDER BY, or one block.
+		// The current rules move a sort outside the limit of the innermost
+		// query into it, and sort before they limit, as the old ones do.
 		{name: "paren_with_paging", query: "(WITH a AS (SELECT x FROM s) SELECT x FROM a LIMIT 2) ORDER BY x",
+			current: []string{"s"}, old: []string{"s"}},
+		{name: "paren_with_paging_constants", query: "(WITH a AS (SELECT 1 AS x UNION ALL SELECT 2 AS x) SELECT x FROM a LIMIT 1) ORDER BY x"},
+		{name: "own_with_paging", query: "WITH a AS (SELECT x FROM s) (SELECT x FROM a LIMIT 1) ORDER BY x",
+			current: []string{"s"}, old: []string{"s"}},
+		{name: "own_with_paging_deep", query: "WITH a AS (SELECT x FROM s) ((SELECT x FROM a LIMIT 1)) ORDER BY x",
+			current: []string{"s"}, old: []string{"s"}},
+		// Same relations, different rows: here the current rules limit first.
+		{name: "paren_with_paging_empty_layer", query: "((WITH a AS (SELECT x FROM s) SELECT x FROM a LIMIT 2)) ORDER BY x",
 			current: []string{"s"}, oldErr: "the old rules merge the ORDER BY and LIMIT clauses of a parenthesized WITH query into one"},
+		// A sort that the two rules may apply in different scopes.
+		{name: "paren_with_paging_subquery", query: "(WITH a AS (SELECT x FROM s) SELECT x FROM a LIMIT 2) ORDER BY (SELECT max(x) FROM a)",
+			current: []string{"s", "a"}, oldErr: "the old rules merge the ORDER BY and LIMIT clauses of a parenthesized WITH query into one"},
 		{name: "paren_with_two_orders", query: "(WITH a AS (SELECT x FROM s) SELECT x FROM a ORDER BY x LIMIT 2) ORDER BY x DESC",
 			current: []string{"s"}, oldErr: "the old rules merge the ORDER BY and LIMIT clauses of a parenthesized WITH query into one"},
 		{name: "paren_with_two_limits", query: "(WITH a AS (SELECT x FROM s) SELECT x FROM a ORDER BY x LIMIT 5) LIMIT 2",
@@ -220,40 +235,137 @@ func TestOrderViewsByCurrentCTEScope(t *testing.T) {
 		[]viewName{ordered[0].name, ordered[1].name, ordered[2].name})
 }
 
-// A current view that the old rules bind differently is preceded by the
-// guard, which fails on a server with the old rules before the view is
-// recreated; a view both rules bind the same has none.
+// A dump with a current view that the old rules bind differently needs the
+// guard, which fails on a server with the old rules; a view both rules bind
+// the same does not.
 func TestCurrentRulesGuard(t *testing.T) {
-	const displaced = "WITH z_source AS (SELECT 1 AS x) SELECT * FROM (WITH a AS (SELECT x FROM z_source), z_source AS (SELECT 2 AS x) SELECT x FROM a) w"
 	marker := currentCTEScopeProtocol
+	view := func(name, query string) dumpView {
+		definition := viewDefinition{Stmt: "CREATE VIEW d." + name + " AS " + query, DefaultDatabase: "d", CTEScopeProtocol: &marker}
+		return dumpView{name: viewName{"d", name}, create: definition.Stmt, definition: &definition}
+	}
+	same := view("same", "WITH a AS (SELECT x FROM s), b AS (SELECT x FROM a) SELECT * FROM b")
 	for _, tt := range []struct {
-		name, query          string
-		intoSession, guarded bool
+		name    string
+		views   []dumpView
+		guarded bool
 	}{
-		{name: "displaced", query: displaced, guarded: true},
-		{name: "displaced_into_session", query: displaced, intoSession: true, guarded: true},
-		{name: "same_bindings", query: "WITH a AS (SELECT x FROM s), b AS (SELECT x FROM a) SELECT * FROM b"},
-		{name: "order_then_limit", query: "(WITH a AS (SELECT 2 AS x UNION ALL SELECT 1 AS x) SELECT x FROM a ORDER BY x DESC) LIMIT 1"},
-		{name: "limit_then_order", query: "(WITH a AS (SELECT 2 AS x UNION ALL SELECT 1 AS x) SELECT x FROM a LIMIT 1) ORDER BY x DESC", guarded: true},
+		{name: "no_views"},
+		{name: "displaced", views: []dumpView{view("v", displacedQuery)}, guarded: true},
+		{name: "one_of_several", views: []dumpView{same, view("v", displacedQuery), view("w", displacedQuery)}, guarded: true},
+		{name: "same_bindings", views: []dumpView{same}},
+		{name: "order_then_limit", views: []dumpView{view("v", "(WITH a AS (SELECT 2 AS x UNION ALL SELECT 1 AS x) SELECT x FROM a ORDER BY x DESC) LIMIT 1")}},
+		{name: "limit_then_order", views: []dumpView{view("v", "(WITH a AS (SELECT 2 AS x UNION ALL SELECT 1 AS x) SELECT x FROM a LIMIT 1) ORDER BY x DESC")}},
+		{name: "limit_then_order_apart", views: []dumpView{view("v", "((WITH a AS (SELECT 2 AS x UNION ALL SELECT 1 AS x) SELECT x FROM a LIMIT 1)) ORDER BY x DESC")}, guarded: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			definition := viewDefinition{Stmt: "CREATE VIEW d.v AS " + tt.query, DefaultDatabase: "d", CTEScopeProtocol: &marker}
-			view := dumpView{name: viewName{"d", "v"}, create: definition.Stmt, definition: &definition, intoSession: tt.intoSession}
 			var buf bytes.Buffer
-			require.NoError(t, showDumpView(sinkOver(&buf), view, viewSQLMode{lowerCaseTableNames: 1}))
+			require.NoError(t, showCurrentRulesGuard(context.Background(), sinkOver(&buf), tt.views, viewSQLMode{lowerCaseTableNames: 1}))
+			if tt.guarded {
+				require.Equal(t, currentRulesGuard+"\n", buf.String())
+			} else {
+				require.Empty(t, buf.String())
+			}
+		})
+	}
+	// The operator has to learn that only a stop at the error protects the
+	// target (a client such as mysql --force sends the rest all the same).
+	require.Contains(t, currentRulesGuard, "must stop at the first error")
+	require.Contains(t, currentRulesGuard, "--force")
+}
+
+// The displaced definition of z_source is in scope by the current rules only.
+const displacedQuery = "WITH z_source AS (SELECT 1 AS x) SELECT * FROM (WITH a AS (SELECT x FROM z_source), z_source AS (SELECT 2 AS x) SELECT x FROM a) w"
+
+// The script drops databases and tables long before it recreates a view. The
+// guard therefore has to be its first statement, also when the view that
+// needs it is in the last of several databases.
+func TestCurrentRulesGuardComesFirst(t *testing.T) {
+	marker := currentCTEScopeProtocol
+	for _, tt := range []struct {
+		name, query string
+		guarded     bool
+	}{
+		{name: "guarded", query: displacedQuery, guarded: true},
+		{name: "not_guarded", query: "SELECT 1 AS x"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, mock := exportTestDB(t)
+			mock.MatchExpectationsInOrder(false)
+			definition, err := json.Marshal(map[string]any{"Stmt": "CREATE VIEW v AS " + tt.query, "DefaultDatabase": "d2", "cte_scope_protocol": marker})
+			require.NoError(t, err)
+			for _, db := range []string{"d1", "d2"} {
+				kind, name := catalog.SystemOrdinaryRel, "t"
+				if db == "d2" {
+					kind, name = catalog.SystemViewRel, "v"
+				}
+				mock.ExpectQuery("select datname, dat_type from mo_catalog.mo_database where datname = ?" + dbScopePredicate).WithArgs(db).
+					WillReturnRows(sqlmock.NewRows([]string{"datname", "dat_type"}).AddRow(db, ""))
+				mock.ExpectQuery("show create database `" + db + "`").
+					WillReturnRows(sqlmock.NewRows([]string{"Database", "Create Database"}).AddRow(db, "CREATE DATABASE "+db))
+				mock.ExpectQuery("select relname,relkind from mo_catalog.mo_tables where reldatabase = ?"+tablesScopePredicate+hiddenHelpersFor(false)).WithArgs(db, db).
+					WillReturnRows(sqlmock.NewRows([]string{"relname", "relkind"}).AddRow(name, kind))
+			}
+			mock.ExpectQuery("show create table `d1`.`t`").
+				WillReturnRows(sqlmock.NewRows([]string{"Table", "Create Table"}).AddRow("t", "CREATE TABLE t (id bigint)"))
+			mock.ExpectQuery("select relname,viewdef from mo_catalog.mo_tables where reldatabase = ? and relkind = 'v' and account_id = current_account_id() and relname in (?)").WithArgs("d2", "v").
+				WillReturnRows(sqlmock.NewRows([]string{"relname", "viewdef"}).AddRow("v", string(definition)))
+			mock.ExpectQuery("select @@lower_case_table_names").
+				WillReturnRows(sqlmock.NewRows([]string{"lower_case_table_names"}).AddRow(1))
+
+			var buf bytes.Buffer
+			opt := Options{dbs: []string{"d1", "d2"}, emptyTables: true, noData: true, netBufferLength: 16384, csvConf: csvConfig{fieldDelimiter: ','}}
+			require.NoError(t, opt.dumpData(context.Background(), sinkOver(&buf)))
+			require.NoError(t, mock.ExpectationsWereMet())
 			got := buf.String()
-			guard, drop := strings.Index(got, currentRulesGuard), strings.Index(got, "DROP VIEW")
-			if !tt.guarded {
-				require.Equal(t, -1, guard, got)
-				return
+			if tt.guarded {
+				require.True(t, strings.HasPrefix(got, currentRulesGuard), got)
+				require.Equal(t, 1, strings.Count(got, "modump_requires_current_cte_scope_rules AS (SELECT 1 AS x)"), got)
+			} else {
+				require.NotContains(t, got, "modump_requires_current_cte_scope_rules")
 			}
-			require.Equal(t, 1, strings.Count(got, currentRulesGuard), got)
-			require.Less(t, guard, drop, got)
-			if !tt.intoSession {
-				// The guard binds in the view's database, so the old server
-				// reports the missing table, not a missing database.
-				require.Less(t, strings.Index(got, "USE `d`;"), guard, got)
+			require.Contains(t, got, "DROP DATABASE IF EXISTS `d1`;")
+			require.Contains(t, got, "DROP VIEW IF EXISTS `d2`.`v`;")
+		})
+	}
+}
+
+// A view that cannot be exported fails the dump before it writes anything.
+func TestUnexportableViewWritesNothing(t *testing.T) {
+	for _, tt := range []struct {
+		name, query, defaultDatabase, wantErr string
+		selected                              bool
+	}{
+		// Saved without the marker: the old rules bind it differently.
+		{name: "rules", query: displacedQuery, defaultDatabase: "d", wantErr: "recreating it at restore would change its results"},
+		{name: "session", query: "SELECT x FROM t", defaultDatabase: "other", selected: true, wantErr: "view d.v resolves unqualified names in database other"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, mock := exportTestDB(t)
+			mock.MatchExpectationsInOrder(false)
+			mock.ExpectQuery("select datname, dat_type from mo_catalog.mo_database where datname = ?" + dbScopePredicate).WithArgs("d").
+				WillReturnRows(sqlmock.NewRows([]string{"datname", "dat_type"}).AddRow("d", ""))
+			opt := Options{dbs: []string{"d"}, emptyTables: !tt.selected, netBufferLength: 16384, csvConf: csvConfig{fieldDelimiter: ','}}
+			tables := "select relname,relkind from mo_catalog.mo_tables where reldatabase = ?" + tablesScopePredicate + hiddenHelpersFor(false)
+			args := []driver.Value{"d", "d"}
+			if tt.selected {
+				opt.tables = Tables{{Name: "t"}, {Name: "v"}}
+				tables += " and relname in (?,?)"
+				args = append(args, "t", "v")
+			} else {
+				mock.ExpectQuery("show create database `d`").
+					WillReturnRows(sqlmock.NewRows([]string{"Database", "Create Database"}).AddRow("d", "CREATE DATABASE d"))
 			}
+			mock.ExpectQuery(tables).WithArgs(args...).
+				WillReturnRows(sqlmock.NewRows([]string{"relname", "relkind"}).AddRow("t", catalog.SystemOrdinaryRel).AddRow("v", catalog.SystemViewRel))
+			mock.ExpectQuery("select relname,viewdef from mo_catalog.mo_tables where reldatabase = ? and relkind = 'v' and account_id = current_account_id() and relname in (?)").WithArgs("d", "v").
+				WillReturnRows(sqlmock.NewRows([]string{"relname", "viewdef"}).AddRow("v", viewDefinitionJSON(t, tt.defaultDatabase, "CREATE VIEW v AS "+tt.query, "")))
+			mock.ExpectQuery("select @@lower_case_table_names").
+				WillReturnRows(sqlmock.NewRows([]string{"lower_case_table_names"}).AddRow(1))
+			var buf bytes.Buffer
+			require.ErrorContains(t, opt.dumpData(context.Background(), sinkOver(&buf)), tt.wantErr)
+			require.Empty(t, buf.String())
+			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
 }
@@ -282,8 +394,11 @@ func TestCurrentRulesGuardIntoSession(t *testing.T) {
 				view := dumpView{name: viewName{"d", "v"}, create: definition.Stmt, definition: &definition, intoSession: true}
 				var buf bytes.Buffer
 				require.NoError(t, showDumpView(sinkOver(&buf), view, viewSQLMode{lowerCaseTableNames: 1}), create)
-				require.Contains(t, buf.String(), currentRulesGuard+"DROP VIEW IF EXISTS `v`;\nCREATE VIEW v AS "+tt.want+";\n")
+				require.Contains(t, buf.String(), "DROP VIEW IF EXISTS `v`;\nCREATE VIEW v AS "+tt.want+";\n")
 				outputs = append(outputs, buf.String())
+				buf.Reset()
+				require.NoError(t, showCurrentRulesGuard(context.Background(), sinkOver(&buf), []dumpView{view}, viewSQLMode{lowerCaseTableNames: 1}))
+				require.Equal(t, currentRulesGuard+"\n", buf.String())
 			}
 			require.Equal(t, outputs[0], outputs[1])
 		})
@@ -294,7 +409,7 @@ func TestCurrentRulesGuardIntoSession(t *testing.T) {
 	view := dumpView{name: viewName{"d", "v"}, create: definition.Stmt, definition: &definition, intoSession: true}
 	var buf bytes.Buffer
 	require.NoError(t, showDumpView(sinkOver(&buf), view, viewSQLMode{lowerCaseTableNames: 1}))
-	require.Contains(t, buf.String(), currentRulesGuard+"DROP VIEW IF EXISTS `v`;\nCREATE VIEW v AS WITH t AS (SELECT x FROM t) SELECT x FROM t {snapshot='s'};")
+	require.Contains(t, buf.String(), "DROP VIEW IF EXISTS `v`;\nCREATE VIEW v AS WITH t AS (SELECT x FROM t) SELECT x FROM t {snapshot='s'};")
 }
 
 // A marker this client does not know names rules it cannot follow.

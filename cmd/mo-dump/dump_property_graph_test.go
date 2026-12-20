@@ -180,6 +180,8 @@ func TestDumpDataSelectedObjectsUseTheirDatabase(t *testing.T) {
 				mock.ExpectQuery("select relname,relkind from mo_catalog.mo_tables where reldatabase = ?"+
 					tablesScopePredicate+hiddenHelpersFor(false)+" and relname in (?)").WithArgs(db, db, "g").
 					WillReturnRows(sqlmock.NewRows([]string{"relname", "relkind"}).AddRow("g", "g"))
+			}
+			for _, db := range dbs {
 				mock.ExpectQuery("show create property graph `" + db + "`.`g`").
 					WillReturnRows(sqlmock.NewRows([]string{"Property Graph", "Create Property Graph"}).AddRow("g", declaration(db)))
 				mock.ExpectQuery("show property graphs from `" + db + "`").

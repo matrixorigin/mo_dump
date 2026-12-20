@@ -45,12 +45,16 @@ func TestDumpDataWholeDatabaseScript(t *testing.T) {
 				AddRow("t", catalog.SystemOrdinaryRel).
 				AddRow("v", catalog.SystemViewRel).
 				AddRow("s", catalog.SystemSequenceRel))
-		mock.ExpectQuery("show create table `db`.`t`").
-			WillReturnRows(sqlmock.NewRows([]string{"Table", "Create Table"}).
-				AddRow("t", "CREATE TABLE t (id bigint)"))
+		// The views are read first, with one catalog-mode query for all of
+		// them: what the script starts with depends on them.
 		mock.ExpectQuery("select relname,viewdef from mo_catalog.mo_tables where reldatabase = ? and relkind = 'v' and account_id = current_account_id() and relname in (?)").WithArgs("db", "v").
 			WillReturnRows(sqlmock.NewRows([]string{"relname", "viewdef"}).
 				AddRow("v", viewDefinitionJSON(t, "db", "CREATE VIEW v AS SELECT * FROM t", "")))
+		mock.ExpectQuery("select @@lower_case_table_names").
+			WillReturnRows(sqlmock.NewRows([]string{"lower_case_table_names"}).AddRow(1))
+		mock.ExpectQuery("show create table `db`.`t`").
+			WillReturnRows(sqlmock.NewRows([]string{"Table", "Create Table"}).
+				AddRow("t", "CREATE TABLE t (id bigint)"))
 		mock.ExpectQuery("select mo_show_visible_bin(atttyp, 2) from mo_catalog.mo_columns where att_database = 'db' and att_relname = 's' and attname = 'last_seq_num'").
 			WillReturnRows(sqlmock.NewRows([]string{"atttyp"}).AddRow("bigint"))
 		mock.ExpectQuery("select last_seq_num, min_value, max_value, start_value, increment_value, cycle, is_called from `db`.`s`").
@@ -79,10 +83,6 @@ func TestDumpDataWholeDatabaseScript(t *testing.T) {
 		mock.ExpectQuery("select * from `db`.`t`").
 			WillReturnRows(sqlmock.NewRowsWithColumnDefinition(sqlmock.NewColumn("id").OfType("INT", int64(0))).AddRow(1)).
 			RowsWillBeClosed()
-		// The catalog-mode query runs once for the collected views after every
-		// selected database has been dumped.
-		mock.ExpectQuery("select @@lower_case_table_names").
-			WillReturnRows(sqlmock.NewRows([]string{"lower_case_table_names"}).AddRow(1))
 
 		var buf bytes.Buffer
 		sink := sinkOver(&buf)
@@ -112,8 +112,6 @@ func TestDumpDataWholeDatabaseScript(t *testing.T) {
 	t.Run("no data keeps sequence definition only", func(t *testing.T) {
 		_, mock := exportTestDB(t)
 		expectCommonQueries(mock)
-		mock.ExpectQuery("select @@lower_case_table_names").
-			WillReturnRows(sqlmock.NewRows([]string{"lower_case_table_names"}).AddRow(1))
 
 		var buf bytes.Buffer
 		sink := sinkOver(&buf)

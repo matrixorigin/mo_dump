@@ -103,6 +103,7 @@ func TestDumpGraphTableView(t *testing.T) {
 			AddRow("v", catalog.SystemViewRel).AddRow("g", catalog.SystemGraphRel).AddRow("person", catalog.SystemOrdinaryRel))
 	mock.ExpectQuery("select relname,viewdef from mo_catalog.mo_tables where reldatabase = ? and relkind = 'v' and account_id = current_account_id() and relname in (?)").WithArgs("d", "v").
 		WillReturnRows(sqlmock.NewRows([]string{"relname", "viewdef"}).AddRow("v", viewDefinitionJSON(t, "d", view, "")))
+	mock.ExpectQuery("select @@lower_case_table_names").WillReturnRows(sqlmock.NewRows([]string{"lower_case_table_names"}).AddRow(1))
 	mock.ExpectQuery("show create property graph `d`.`g`").
 		WillReturnRows(sqlmock.NewRows([]string{"Property Graph", "Create Property Graph"}).AddRow("g", graph))
 	mock.ExpectQuery("show create table `d`.`person`").
@@ -111,7 +112,6 @@ func TestDumpGraphTableView(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"Property_graphs_in_d", "Status"}).AddRow("g", "VALID"))
 	mock.ExpectQuery("select * from `d`.`person`").
 		WillReturnRows(sqlmock.NewRowsWithColumnDefinition(sqlmock.NewColumn("id").OfType("INT", int64(0))).AddRow(int64(1)))
-	mock.ExpectQuery("select @@lower_case_table_names").WillReturnRows(sqlmock.NewRows([]string{"lower_case_table_names"}).AddRow(1))
 
 	opt := Options{dbs: []string{"d"}, emptyTables: true, netBufferLength: defaultNetBufferLength}
 	require.NoError(t, runDumpDataOverStdout(t, &opt, context.Background()))

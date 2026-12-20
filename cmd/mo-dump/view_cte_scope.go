@@ -15,8 +15,10 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"reflect"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
@@ -227,7 +229,7 @@ func hasQueryClauses(query *tree.Select) bool {
 // ORDER BY or LIMIT, and ignore an inner TIME WINDOW; the current rules may
 // apply each layer of a WITH query in turn and use the inner TIME WINDOW.
 // One sort in the layer of the limit or inside it gives the same rows either
-// way.
+// way, and so does a sort outside it that the current rules move there.
 func (c *viewReferenceCollector) noteLayerClauses(layers []*tree.Select) {
 	hasWith, orders, limits, orderAt, limitAt := false, 0, 0, 0, 0
 	for i, layer := range layers {
@@ -244,9 +246,59 @@ func (c *viewReferenceCollector) noteLayerClauses(layers []*tree.Select) {
 	}
 	// layers run from the outermost inward: a sort outside the limit
 	// would sort the limited rows.
-	if hasWith && (orders > 1 || limits > 1 || (orders == 1 && limits == 1 && orderAt < limitAt)) {
+	if hasWith && (orders > 1 || limits > 1 || (orders == 1 && limits == 1 && orderAt < limitAt && !sortJoinsLimit(layers, orderAt, limitAt))) {
 		c.change("the old rules merge the ORDER BY and LIMIT clauses of a parenthesized WITH query into one")
 	}
+}
+
+// sortJoinsLimit reports whether the current rules apply a sort that stands
+// outside the limit of the innermost query in that query, before its limit,
+// as the old rules do (ownLimitCompose in ordinaryPaginationWrap). They put a
+// page between the two when the sort stands outside an empty layer around the
+// first WITH, and when another WITH comes in between. A sort with a subquery
+// also keeps its own page when the subquery names one of the query's CTEs;
+// every such sort is taken to do so.
+func sortJoinsLimit(layers []*tree.Select, orderAt, limitAt int) bool {
+	last := len(layers) - 1
+	first := slices.IndexFunc(layers, func(layer *tree.Select) bool { return layer.With != nil })
+	if limitAt != last || orderAt < first-1 {
+		return false
+	}
+	for i := first + 1; i < last; i++ {
+		if layers[i].With != nil {
+			return false
+		}
+	}
+	return !holdsSubquery(reflect.ValueOf(layers[orderAt].OrderBy))
+}
+
+// holdsSubquery reports whether a parsed node has a subquery in it.
+func holdsSubquery(value reflect.Value) bool {
+	switch value.Kind() {
+	case reflect.Interface, reflect.Pointer:
+		if value.IsNil() {
+			return false
+		}
+		if value.CanInterface() {
+			if _, ok := value.Interface().(*tree.Subquery); ok {
+				return true
+			}
+		}
+		return holdsSubquery(value.Elem())
+	case reflect.Struct:
+		for i := 0; i < value.NumField(); i++ {
+			if value.Type().Field(i).IsExported() && holdsSubquery(value.Field(i)) {
+				return true
+			}
+		}
+	case reflect.Slice, reflect.Array:
+		for i := 0; i < value.Len(); i++ {
+			if holdsSubquery(value.Index(i)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // pagedLayers reports whether the current rules compose a chain of
@@ -356,17 +408,34 @@ func cteBindingChange(old, current *viewReferenceCollector) string {
 }
 
 // currentRulesGuard fails while it is bound by a server with the old CTE
-// rules, before the script recreates a view those rules would bind
-// differently. Under the old rules the later sibling CTE masks the outer
+// rules. A script with a view that those rules would bind differently starts
+// with it, before it drops anything. It is an ordinary statement: only a
+// client that stops at the first error is kept from the rest. Under the old rules the later sibling CTE masks the outer
 // one, so the name falls through to the catalog. It is read as of timestamp
 // 1, when neither the restore database nor any table of a user existed, so
 // the read fails even where a table of that name exists now. The current
 // rules read the outer CTE, which ignores the timestamp; the statement then
 // returns no rows.
-const currentRulesGuard = "-- The next view binds its CTEs by MatrixOne's current scope rules, and a server with the old rules would bind it differently.\n" +
-	"-- On such a server the following statement fails: restore this dump on a server with the current rules.\n" +
+const currentRulesGuard = "-- This dump holds views that bind their CTEs by MatrixOne's current scope rules. A server with the old rules would bind them differently.\n" +
+	"-- On such a server the next statement fails, before anything is dropped: restore this dump on a server with the current rules.\n" +
+	"-- The import must stop at the first error. A client that goes on after errors, such as mysql --force, replaces the objects in spite of it.\n" +
 	"WITH modump_requires_current_cte_scope_rules AS (SELECT 1 AS x) SELECT x FROM (WITH a AS (SELECT x FROM modump_requires_current_cte_scope_rules {MO_TS = 1}), " +
 	"modump_requires_current_cte_scope_rules AS (SELECT 2 AS x) SELECT x FROM a) w WHERE x = 0;\n"
+
+// showCurrentRulesGuard writes the guard when a view of the dump needs it.
+func showCurrentRulesGuard(ctx context.Context, out *dumpSink, views []dumpView, mode viewSQLMode) error {
+	for _, view := range views {
+		analysis, err := analyzeDumpView(ctx, view, mode)
+		if err != nil {
+			return err
+		}
+		if analysis.oldRulesChange != "" {
+			out.printf("%s\n", currentRulesGuard)
+			return nil
+		}
+	}
+	return nil
+}
 
 func describeBinding(cte *tree.CTE, bound bool) string {
 	switch {

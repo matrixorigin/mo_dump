@@ -156,6 +156,24 @@ func analyzeDumpView(ctx context.Context, view dumpView, mode viewSQLMode) (view
 	return analysis, nil
 }
 
+// checkSessionViews reports a view that cannot move into the restore
+// session's database, before the script begins.
+func checkSessionViews(ctx context.Context, views []dumpView, mode viewSQLMode) error {
+	for _, view := range views {
+		if !view.intoSession {
+			continue
+		}
+		analysis, err := analyzeDumpView(ctx, view, mode)
+		if err != nil {
+			return err
+		}
+		if _, err := sessionViewDDL(view, analysis); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // quoteIdentifier quotes one identifier, not a qualified name.
 func quoteIdentifier(name string) string { return "`" + strings.ReplaceAll(name, "`", "``") + "`" }
 

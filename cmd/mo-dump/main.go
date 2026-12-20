@@ -282,12 +282,80 @@ func writeSuccessFootnotes(w io.Writer, cost time.Duration, csvNote bool) error 
 	return err
 }
 
+// selectedDatabase is one database of the dump with its selected objects.
+type selectedDatabase struct {
+	Db
+	// create is the statement that recreates the database itself; empty when
+	// only some of its objects are selected.
+	create string
+	tables Tables
+}
+
+// readSelection lists the selected objects of every database and reads the
+// definitions of the views among them. intoSession reports a selection from
+// one database: it is written without database names and restores into the
+// session's database, where its views follow it.
+func (opt *Options) readSelection(ctx context.Context) (databases []selectedDatabase, views []dumpView, intoSession bool, err error) {
+	// Resolve every database first: how selected objects restore depends on
+	// how many distinct databases there are, and a database named twice is
+	// dumped once.
+	seen := make(map[string]bool, len(opt.dbs))
+	for _, db := range opt.dbs {
+		dbStruct, err := getDatabaseType(ctx, db, opt.sysAccount)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		// The catalog's name of the database, not the requested spelling.
+		if !seen[dbStruct.Name] {
+			seen[dbStruct.Name] = true
+			databases = append(databases, selectedDatabase{Db: dbStruct})
+		}
+	}
+	intoSession = !opt.emptyTables && len(databases) == 1
+	for i := range databases {
+		selected := &databases[i]
+		subscription := selected.DBType == catalog.SystemDBTypeSubscription
+		if subscription && len(opt.confirmedPermanentTables) > 0 {
+			return nil, nil, false, moerr.NewInvalidInputf(ctx, "-confirm-permanent-table cannot validate subscription database %q", selected.Name)
+		}
+		if opt.emptyTables {
+			opt.tables = nil
+		}
+		if len(opt.tables) == 0 { //dump all tables
+			if subscription {
+				selected.create = "CREATE DATABASE IF NOT EXISTS " + quoteIdentifier(selected.Name)
+			} else if selected.create, err = getCreateDB(selected.Name); err != nil {
+				return nil, nil, false, err
+			}
+		}
+		if subscription {
+			opt.tables, err = opt.getSubScriptionTables(ctx, selected.Name, opt.tables)
+		} else {
+			opt.tables, err = getTables(ctx, selected.Name, opt.tables, *opt)
+		}
+		if err != nil {
+			return nil, nil, false, err
+		}
+		selected.tables = opt.tables
+		for _, table := range selected.tables {
+			if table.Kind != catalog.SystemViewRel {
+				continue
+			}
+			view, err := getDumpView(ctx, selected.Name, table.Name, opt.sysAccount)
+			if err != nil {
+				return nil, nil, false, err
+			}
+			view.intoSession = intoSession
+			views = append(views, view)
+		}
+	}
+	return databases, views, intoSession, nil
+}
+
 func (opt *Options) dumpData(ctx context.Context, out *dumpSink) error {
 	var (
-		createDb    string
 		createTable []string
 		stateSQL    []string
-		views       []dumpView
 		err         error
 	)
 
@@ -297,6 +365,30 @@ func (opt *Options) dumpData(ctx context.Context, out *dumpSink) error {
 			return err
 		}
 		defer conn.Close()
+	}
+
+	// The views decide what the script starts with, so they are read and
+	// analyzed before anything is written.
+	databases, views, intoSession, err := opt.readSelection(ctx)
+	if err != nil {
+		return err
+	}
+	var mode viewSQLMode
+	if len(views) > 0 {
+		mode, err = getViewCatalogMode(ctx)
+		if err != nil {
+			return fmt.Errorf("cannot read view catalog mode: %w", err)
+		}
+	}
+	orderedViews, err := orderDumpViews(ctx, views, mode)
+	if err != nil {
+		return err
+	}
+	if err := checkSessionViews(ctx, orderedViews, mode); err != nil {
+		return err
+	}
+	if err := showCurrentRulesGuard(ctx, out, orderedViews, mode); err != nil {
+		return err
 	}
 
 	// add foreign_key_checks variable to dump file
@@ -312,44 +404,12 @@ func (opt *Options) dumpData(ctx context.Context, out *dumpSink) error {
 	// variable names are case-insensitive.
 	out.printf("SET @MODUMP_SCRIPT_SAVED_SQL_MODE=@@SESSION.sql_mode;\nSET SESSION sql_mode=(SELECT TRIM(BOTH ',' FROM REPLACE(CONCAT(',',@@session.sql_mode,','),',NO_BACKSLASH_ESCAPES,',',')));\n\n\n")
 
-	// Resolve every database before writing any of them: how selected objects
-	// restore depends on how many distinct databases there are, and a
-	// database named twice is dumped once.
-	dbStructs := make([]Db, 0, len(opt.dbs))
-	seen := make(map[string]bool, len(opt.dbs))
-	for _, db := range opt.dbs {
-		var dbStruct Db
-		dbStruct, err = getDatabaseType(ctx, db, opt.sysAccount)
-		if err != nil {
-			return err
-		}
-		if !seen[dbStruct.Name] {
-			seen[dbStruct.Name] = true
-			dbStructs = append(dbStructs, dbStruct)
-		}
-	}
-	// A selection from one database is written without database names and
-	// restores into the session's database; views follow it there.
-	intoSession := !opt.emptyTables && len(dbStructs) == 1
-	for _, dbStruct := range dbStructs {
-		if dbStruct.DBType == catalog.SystemDBTypeSubscription && len(opt.confirmedPermanentTables) > 0 {
-			return moerr.NewInvalidInputf(ctx, "-confirm-permanent-table cannot validate subscription database %q", dbStruct.Name)
-		}
-		db := dbStruct.Name // Catalog identity, not the requested spelling.
-		if opt.emptyTables {
-			opt.tables = nil
-		}
-		if len(opt.tables) == 0 { //dump all tables
-			if dbStruct.DBType == catalog.SystemDBTypeSubscription {
-				createDb = "CREATE DATABASE IF NOT EXISTS " + quoteIdentifier(db)
-			} else {
-				createDb, err = getCreateDB(db)
-				if err != nil {
-					return err
-				}
-			}
+	for _, selected := range databases {
+		db := selected.Name
+		opt.tables = selected.tables
+		if selected.create != "" {
 			out.printf("DROP DATABASE IF EXISTS %s;\n", quoteIdentifier(db))
-			out.printf("%s ;\n", createDb)
+			out.printf("%s ;\n", selected.create)
 			out.printf("USE %s;\n\n\n", quoteIdentifier(db))
 		} else if !intoSession {
 			// Selected objects are written without their database. With
@@ -359,17 +419,6 @@ func (opt *Options) dumpData(ctx context.Context, out *dumpSink) error {
 			out.printf("USE %s;\n\n\n", quoteIdentifier(db))
 		}
 
-		if dbStruct.DBType == catalog.SystemDBTypeSubscription {
-			opt.tables, err = opt.getSubScriptionTables(ctx, db, opt.tables)
-			if err != nil {
-				return err
-			}
-		} else {
-			opt.tables, err = getTables(ctx, db, opt.tables, *opt)
-			if err != nil {
-				return err
-			}
-		}
 		createTable = make([]string, len(opt.tables))
 		stateSQL = make([]string, len(opt.tables))
 		for i, tbl := range opt.tables {
@@ -380,13 +429,7 @@ func (opt *Options) dumpData(ctx context.Context, out *dumpSink) error {
 					return err
 				}
 			case catalog.SystemViewRel:
-				view, err := getDumpView(ctx, db, tbl.Name, opt.sysAccount)
-				if err != nil {
-					return err
-				}
-				view.intoSession = intoSession
-				views = append(views, view)
-				createTable[i] = view.create
+				// Read above and written after everything it can select from.
 			case catalog.SystemSequenceRel:
 				// A sequence's current definition and allocation state live in
 				// its backing row, not in SHOW CREATE TABLE
@@ -466,7 +509,6 @@ func (opt *Options) dumpData(ctx context.Context, out *dumpSink) error {
 				}
 				showCreateTable(out, create, true)
 			case catalog.SystemViewRel:
-				// The definition and its creation mode were captured together above.
 				continue
 			default:
 				err = moerr.NewNotSupported(ctx, fmt.Sprintf("table: %s table type: %s", tbl.Name, tbl.Kind))
@@ -476,17 +518,6 @@ func (opt *Options) dumpData(ctx context.Context, out *dumpSink) error {
 				return e
 			}
 		}
-	}
-	var mode viewSQLMode
-	if len(views) > 0 {
-		mode, err = getViewCatalogMode(ctx)
-		if err != nil {
-			return fmt.Errorf("cannot read view catalog mode: %w", err)
-		}
-	}
-	orderedViews, err := orderDumpViews(ctx, views, mode)
-	if err != nil {
-		return err
 	}
 	for _, view := range orderedViews {
 		if err := showDumpView(out, view, mode); err != nil {
