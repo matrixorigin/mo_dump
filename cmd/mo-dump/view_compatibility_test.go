@@ -393,10 +393,8 @@ func TestDumpViewDependencies(t *testing.T) {
 					// view p where the current ones read the outer CTE p.
 					require.ErrorContains(t, err, "p reads a table or view by the old rules and a CTE by the current ones")
 				}
-				// The dump preamble (fk preset + sql_mode pin for
-				// matrixorigin/matrixone#30587) is emitted before any
-				// relation DDL even when the dump later fails.
-				require.Equal(t, "SET foreign_key_checks = 0;\n\nSET @MODUMP_SCRIPT_SAVED_SQL_MODE=@@SESSION.sql_mode;\nSET SESSION sql_mode=(SELECT TRIM(BOTH ',' FROM REPLACE(CONCAT(',',@@session.sql_mode,','),',NO_BACKSLASH_ESCAPES,',',')));\n\n\n", output, "failure must not emit relation DDL")
+				// The views are read and analyzed before the script begins.
+				require.Empty(t, output)
 			}
 		})
 	}

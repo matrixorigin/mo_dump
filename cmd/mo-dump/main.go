@@ -282,12 +282,69 @@ func writeSuccessFootnotes(w io.Writer, cost time.Duration, csvNote bool) error 
 	return err
 }
 
+// selectedDatabase is one database of the dump with its selected objects.
+type selectedDatabase struct {
+	Db
+	// create is the statement that recreates the database itself; empty when
+	// only some of its objects are selected.
+	create string
+	tables Tables
+}
+
+// readSelection lists the selected objects of every database and reads the
+// definitions of the views among them.
+func (opt *Options) readSelection(ctx context.Context) ([]selectedDatabase, []dumpView, error) {
+	var databases []selectedDatabase
+	var views []dumpView
+	for _, db := range opt.dbs {
+		dbStruct, err := getDatabaseType(ctx, db, opt.sysAccount)
+		if err != nil {
+			return nil, nil, err
+		}
+		subscription := dbStruct.DBType == catalog.SystemDBTypeSubscription
+		if subscription && len(opt.confirmedPermanentTables) > 0 {
+			return nil, nil, moerr.NewInvalidInputf(ctx, "-confirm-permanent-table cannot validate subscription database %q", dbStruct.Name)
+		}
+		if opt.emptyTables {
+			opt.tables = nil
+		}
+		selected := selectedDatabase{Db: dbStruct}
+		if len(opt.tables) == 0 { //dump all tables
+			if subscription {
+				selected.create = "CREATE DATABASE IF NOT EXISTS " + quoteIdentifier(dbStruct.Name)
+			} else if selected.create, err = getCreateDB(dbStruct.Name); err != nil {
+				return nil, nil, err
+			}
+		}
+		// The catalog's name of the database, not the requested spelling.
+		if subscription {
+			opt.tables, err = opt.getSubScriptionTables(ctx, dbStruct.Name, opt.tables)
+		} else {
+			opt.tables, err = getTables(ctx, dbStruct.Name, opt.tables, *opt)
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		selected.tables = opt.tables
+		databases = append(databases, selected)
+		for _, table := range selected.tables {
+			if table.Kind != catalog.SystemViewRel {
+				continue
+			}
+			view, err := getDumpView(ctx, dbStruct.Name, table.Name, opt.sysAccount)
+			if err != nil {
+				return nil, nil, err
+			}
+			views = append(views, view)
+		}
+	}
+	return databases, views, nil
+}
+
 func (opt *Options) dumpData(ctx context.Context, out *dumpSink) error {
 	var (
-		createDb    string
 		createTable []string
 		stateSQL    []string
-		views       []dumpView
 		err         error
 	)
 
@@ -297,6 +354,27 @@ func (opt *Options) dumpData(ctx context.Context, out *dumpSink) error {
 			return err
 		}
 		defer conn.Close()
+	}
+
+	// The views decide what the script starts with, so they are read and
+	// analyzed before anything is written.
+	databases, views, err := opt.readSelection(ctx)
+	if err != nil {
+		return err
+	}
+	var mode viewSQLMode
+	if len(views) > 0 {
+		mode, err = getViewCatalogMode(ctx)
+		if err != nil {
+			return fmt.Errorf("cannot read view catalog mode: %w", err)
+		}
+	}
+	orderedViews, err := orderDumpViews(ctx, views, mode)
+	if err != nil {
+		return err
+	}
+	if err := showCurrentRulesGuard(ctx, out, orderedViews, mode); err != nil {
+		return err
 	}
 
 	// add foreign_key_checks variable to dump file
@@ -312,45 +390,15 @@ func (opt *Options) dumpData(ctx context.Context, out *dumpSink) error {
 	// variable names are case-insensitive.
 	out.printf("SET @MODUMP_SCRIPT_SAVED_SQL_MODE=@@SESSION.sql_mode;\nSET SESSION sql_mode=(SELECT TRIM(BOTH ',' FROM REPLACE(CONCAT(',',@@session.sql_mode,','),',NO_BACKSLASH_ESCAPES,',',')));\n\n\n")
 
-	for _, db := range opt.dbs {
-		var dbStruct Db
-		dbStruct, err = getDatabaseType(ctx, db, opt.sysAccount)
-		if err != nil {
-			return err
-		}
-
-		if dbStruct.DBType == catalog.SystemDBTypeSubscription && len(opt.confirmedPermanentTables) > 0 {
-			return moerr.NewInvalidInputf(ctx, "-confirm-permanent-table cannot validate subscription database %q", dbStruct.Name)
-		}
-		db = dbStruct.Name // Catalog identity, not the requested spelling.
-		if opt.emptyTables {
-			opt.tables = nil
-		}
-		if len(opt.tables) == 0 { //dump all tables
-			if dbStruct.DBType == catalog.SystemDBTypeSubscription {
-				createDb = "CREATE DATABASE IF NOT EXISTS " + quoteIdentifier(db)
-			} else {
-				createDb, err = getCreateDB(db)
-				if err != nil {
-					return err
-				}
-			}
+	for _, selected := range databases {
+		db := selected.Name
+		opt.tables = selected.tables
+		if selected.create != "" {
 			out.printf("DROP DATABASE IF EXISTS %s;\n", quoteIdentifier(db))
-			out.printf("%s ;\n", createDb)
+			out.printf("%s ;\n", selected.create)
 			out.printf("USE %s;\n\n\n", quoteIdentifier(db))
 		}
 
-		if dbStruct.DBType == catalog.SystemDBTypeSubscription {
-			opt.tables, err = opt.getSubScriptionTables(ctx, db, opt.tables)
-			if err != nil {
-				return err
-			}
-		} else {
-			opt.tables, err = getTables(ctx, db, opt.tables, *opt)
-			if err != nil {
-				return err
-			}
-		}
 		createTable = make([]string, len(opt.tables))
 		stateSQL = make([]string, len(opt.tables))
 		for i, tbl := range opt.tables {
@@ -361,12 +409,7 @@ func (opt *Options) dumpData(ctx context.Context, out *dumpSink) error {
 					return err
 				}
 			case catalog.SystemViewRel:
-				view, err := getDumpView(ctx, db, tbl.Name, opt.sysAccount)
-				if err != nil {
-					return err
-				}
-				views = append(views, view)
-				createTable[i] = view.create
+				// Read above and written after everything it can select from.
 			case catalog.SystemSequenceRel:
 				// A sequence's current definition and allocation state live in
 				// its backing row, not in SHOW CREATE TABLE
@@ -427,7 +470,6 @@ func (opt *Options) dumpData(ctx context.Context, out *dumpSink) error {
 				out.printf("DROP TABLE IF EXISTS %s;\n", quoteIdentifier(tbl.Name))
 				showCreateTable(out, create, true)
 			case catalog.SystemViewRel:
-				// The definition and its creation mode were captured together above.
 				continue
 			default:
 				err = moerr.NewNotSupported(ctx, fmt.Sprintf("table: %s table type: %s", tbl.Name, tbl.Kind))
@@ -437,17 +479,6 @@ func (opt *Options) dumpData(ctx context.Context, out *dumpSink) error {
 				return e
 			}
 		}
-	}
-	var mode viewSQLMode
-	if len(views) > 0 {
-		mode, err = getViewCatalogMode(ctx)
-		if err != nil {
-			return fmt.Errorf("cannot read view catalog mode: %w", err)
-		}
-	}
-	orderedViews, err := orderDumpViews(ctx, views, mode)
-	if err != nil {
-		return err
 	}
 	for _, view := range orderedViews {
 		if err := showDumpView(out, view, mode); err != nil {
