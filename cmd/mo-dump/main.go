@@ -28,6 +28,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -296,6 +297,13 @@ type selectedDatabase struct {
 func (opt *Options) readSelection(ctx context.Context) ([]selectedDatabase, []dumpView, error) {
 	var databases []selectedDatabase
 	var views []dumpView
+	// Every database is looked up with the requested names; each lookup
+	// returns its own copy, so a later database cannot rewrite the
+	// selection kept for an earlier one.
+	requested := opt.tables
+	if opt.emptyTables {
+		requested = nil
+	}
 	for _, db := range opt.dbs {
 		dbStruct, err := getDatabaseType(ctx, db, opt.sysAccount)
 		if err != nil {
@@ -305,11 +313,8 @@ func (opt *Options) readSelection(ctx context.Context) ([]selectedDatabase, []du
 		if subscription && len(opt.confirmedPermanentTables) > 0 {
 			return nil, nil, moerr.NewInvalidInputf(ctx, "-confirm-permanent-table cannot validate subscription database %q", dbStruct.Name)
 		}
-		if opt.emptyTables {
-			opt.tables = nil
-		}
 		selected := selectedDatabase{Db: dbStruct}
-		if len(opt.tables) == 0 { //dump all tables
+		if len(requested) == 0 { //dump all tables
 			if subscription {
 				selected.create = "CREATE DATABASE IF NOT EXISTS " + quoteIdentifier(dbStruct.Name)
 			} else if selected.create, err = getCreateDB(dbStruct.Name); err != nil {
@@ -317,15 +322,15 @@ func (opt *Options) readSelection(ctx context.Context) ([]selectedDatabase, []du
 			}
 		}
 		// The catalog's name of the database, not the requested spelling.
+		names := slices.Clone(requested)
 		if subscription {
-			opt.tables, err = opt.getSubScriptionTables(ctx, dbStruct.Name, opt.tables)
+			selected.tables, err = opt.getSubScriptionTables(ctx, dbStruct.Name, names)
 		} else {
-			opt.tables, err = getTables(ctx, dbStruct.Name, opt.tables, *opt)
+			selected.tables, err = getTables(ctx, dbStruct.Name, names, *opt)
 		}
 		if err != nil {
 			return nil, nil, err
 		}
-		selected.tables = opt.tables
 		databases = append(databases, selected)
 		for _, table := range selected.tables {
 			if table.Kind != catalog.SystemViewRel {

@@ -158,6 +158,81 @@ func TestViewCTEScopeMatchesServer(t *testing.T) {
 		// The displaced definition is the CTE being bound: not in scope.
 		{name: "outer_in_binding", query: "WITH s AS (SELECT * FROM (WITH a AS (SELECT x FROM s), s AS (SELECT 1 AS x) SELECT * FROM a) w) SELECT * FROM s",
 			current: []string{"s"}, old: []string{"s"}},
+		// An ancestor's mask bounds a lookup from a body declared inside it:
+		// the inner b reads the table, not the outer CTE its declaration
+		// displaced. The old rules refuse the self-reference, as in
+		// self_reference.
+		{name: "mask_ancestor", query: "WITH b AS (SELECT 1 AS x) SELECT x FROM (WITH a AS (WITH b AS (SELECT x FROM b), z AS (SELECT x FROM b) SELECT x FROM z), b AS (SELECT 2 AS x) SELECT x FROM a) q",
+			current: []string{"b"}, oldErr: "nonrecursive CTE b references itself"},
+		{name: "mask_ancestor_one", query: "WITH b AS (SELECT 1 AS x) SELECT x FROM (WITH a AS (WITH b AS (SELECT x FROM b) SELECT x FROM b), b AS (SELECT 2 AS x) SELECT x FROM a) q",
+			oldErr: "b reads a table or view by the old rules and a CTE by the current ones"},
+		// A parenthesized WITH replaces a CTE of the same frame: from its
+		// body the name reads the replaced definition (t), not the one
+		// further out (s). The old server binds it differently.
+		{name: "paren_replaced_in_frame", query: "WITH b AS (SELECT x FROM s) SELECT x FROM (WITH b AS (SELECT x FROM t) (WITH b AS (WITH a AS (SELECT x FROM b) SELECT x FROM a) SELECT x FROM b) LIMIT 1) q",
+			current: []string{"t"}, oldErr: "b reads another declaration of that CTE by the current rules"},
+		// A WITH in a derived table of a CTE body replaces nothing of its own
+		// frame: from the body of the inner b, a's mask ends the lookup
+		// before the inherited b (t) or the outer one (s).
+		{name: "inherited_frame", query: "WITH b AS (SELECT x FROM s) SELECT * FROM (WITH a AS (WITH b AS (SELECT x FROM t) SELECT * FROM (WITH b AS (SELECT x FROM b), c AS (SELECT x FROM b) SELECT x FROM c) d), b AS (SELECT x FROM q) SELECT x FROM a) w",
+			current: []string{"b"}, oldErr: "nonrecursive CTE b references itself"},
+		// The replaced definition is reached only past the mask of its
+		// declaration frame: a's later b ends the lookup first.
+		{name: "paren_replaced_masked", query: "WITH q AS (SELECT x FROM b) SELECT x FROM (WITH a AS (WITH q AS (SELECT x FROM q), b AS (SELECT x FROM q) (WITH b AS (SELECT x FROM b), z AS (SELECT x FROM b) SELECT x FROM z) LIMIT 1), b AS (SELECT 2 AS x), q AS (SELECT 3 AS x) SELECT x FROM a) d",
+			current: []string{"b"}, oldErr: "nonrecursive CTE b references itself"},
+		// A recursive body declares every WITH of its chain in one frame:
+		// the inner b reads the outermost b, not the one it replaced.
+		{name: "recursive_body_replaced", query: "WITH b AS (SELECT x FROM q), q AS (SELECT 1 AS x) SELECT x FROM (WITH RECURSIVE r(x) AS (WITH b AS (SELECT x FROM q) (WITH b AS (SELECT x FROM b) SELECT x FROM b UNION ALL SELECT x+1 FROM r WHERE x<3) LIMIT 3), q AS (SELECT 2 AS x) SELECT x FROM r) d",
+			current: []string{"q"}, oldErr: "the old rules drop the clauses around the parenthesized body of CTE r"},
+		// The rank option keeps the inner query whole: the sort's subquery
+		// reads the q of the enclosing body, whose body reads the table.
+		{name: "page_rank_subquery", query: "WITH q AS (SELECT 1 AS x) SELECT x FROM (WITH a AS (WITH q AS (SELECT x FROM q), c AS ((WITH q AS (SELECT 2 AS x) SELECT x FROM q LIMIT 1 BY RANK WITH OPTION 'nprobe=3') ORDER BY (SELECT MAX(x) FROM q)) SELECT x FROM c), q AS (SELECT 3 AS x) SELECT x FROM a) d",
+			current: []string{"q"}, oldErr: "the old rules drop the clauses around the parenthesized body of CTE c"},
+		// The old server binds the anchor and members of a recursive CTE
+		// without the body's own WITH; the current one declares it on a
+		// scope that knows the recursion only as an owner.
+		{name: "recursive_body_with", query: "WITH RECURSIVE r(x) AS (WITH a AS (WITH c AS (SELECT x FROM a) SELECT x + 1 AS x FROM c) SELECT x FROM a UNION ALL SELECT x + 1 FROM r WHERE x < 3) SELECT x FROM r",
+			current: []string{"a"}, oldErr: "a reads a table or view by the old rules and a CTE by the current ones"},
+		{name: "recursive_body_scope", query: "WITH b AS (SELECT x FROM s) SELECT x FROM (WITH RECURSIVE r(x) AS (WITH b AS (SELECT x FROM b), c AS (SELECT x FROM b) SELECT x FROM c UNION ALL SELECT x + 1 FROM r WHERE x < 3), b AS (SELECT x FROM q) SELECT x FROM r) d",
+			current: []string{"s"}, oldErr: "c reads a table or view by the old rules and a CTE by the current ones"},
+		// The anchor binds with the recursion active: its later sibling b
+		// masks the name, and the body's own b is declared inside it.
+		{name: "recursive_anchor_mask", query: "WITH RECURSIVE r(x) AS (WITH b AS (SELECT x FROM t) SELECT x FROM b UNION ALL SELECT x + 1 FROM r WHERE x < 3), b AS (SELECT x FROM q) SELECT x FROM r",
+			current: []string{"b"}, old: []string{"b"}},
+		// Both servers bind the anchor as the query of a SELECT of its own:
+		// its TIME WINDOW is an inner one, which only the current rules
+		// apply (current 1 row counted, old 2).
+		{name: "recursive_anchor_window", query: "WITH RECURSIVE r(n) AS ((((WITH a AS (SELECT ts FROM t) SELECT COUNT(*) AS n FROM a) LIMIT 1) INTERVAL(ts,1,MINUTE) ORDER BY n) UNION ALL SELECT n FROM r WHERE n < 0) SELECT n FROM r",
+			current: []string{"t"}, oldErr: "the old rules ignore the TIME WINDOW of a parenthesized query"},
+		// The old server takes a qualified d.r for the recursion (and then
+		// rejects the ORDER BY); the current one binds an ordinary UNION.
+		{name: "recursive_qualified_order", query: "WITH a AS (WITH RECURSIVE b AS (SELECT 1 AS x), r(x) AS (WITH z AS (SELECT 0 AS x) SELECT x FROM b UNION ALL SELECT x FROM d.r ORDER BY x) SELECT x FROM r), b AS (SELECT 2 AS x) SELECT x FROM a",
+			current: []string{"r"}, oldErr: "the old and the current rules split the body of recursive CTE r differently"},
+		// Neither server binds the window of a recursive body.
+		{name: "recursive_body_window", query: "WITH a AS (WITH RECURSIVE r(x) AS (WITH b AS (SELECT 1 AS x) SELECT 1 AS x UNION ALL SELECT x+1 FROM r WHERE x<3 INTERVAL(x,1,MINUTE) FILL(VALUE,(SELECT x FROM b))) SELECT x FROM r), b AS (SELECT 2 AS x) SELECT x FROM a"},
+		// The old server takes the qualified d.r for the recursion, the
+		// current one binds an ordinary UNION (old: the view fails).
+		{name: "recursive_qualified", query: "WITH a AS (WITH RECURSIVE b AS (SELECT x FROM s), r(x) AS (WITH z AS (SELECT 0 AS x) SELECT x FROM b UNION ALL SELECT q.x FROM d.r q) SELECT x FROM r), b AS (SELECT 2 AS x) SELECT x FROM a",
+			current: []string{"s", "r"}, oldErr: "the old and the current rules split the body of recursive CTE r differently"},
+		{name: "recursive_body_no_member", query: "WITH RECURSIVE r AS (WITH a AS (SELECT x FROM s) SELECT x FROM a UNION ALL SELECT x FROM t) SELECT x FROM r",
+			current: []string{"s", "t"}, old: []string{"s", "t"}},
+		// The old rules skip every nonrecursive CTE still being bound, an
+		// ancestor too: a reads the table by both rules.
+		{name: "legacy_ancestor", query: "WITH a AS (WITH b AS (SELECT x FROM a) SELECT x FROM b) SELECT x FROM a",
+			current: []string{"a"}, old: []string{"a"}},
+		{name: "legacy_ancestor_deep", query: "WITH a AS (WITH b AS (WITH c AS (SELECT x FROM a) SELECT x FROM c) SELECT x FROM b) SELECT x FROM a",
+			current: []string{"a"}, old: []string{"a"}},
+		// A rank option or a lock on the limited query keeps the current
+		// rules from moving the outer sort into it: they limit first.
+		{name: "page_rank_option", query: "(WITH a AS (SELECT 2 AS x UNION ALL SELECT 1 AS x) SELECT x FROM a LIMIT 1 BY RANK WITH OPTION 'nprobe=3') ORDER BY x",
+			oldErr: "the old rules merge the ORDER BY and LIMIT clauses of a parenthesized WITH query into one"},
+		// On a wrapper they keep the whole chain on the ordinary binder,
+		// which sorts and then limits, as the old rules do.
+		{name: "page_wrapper_time_window", query: "(WITH a AS (SELECT ts FROM t) SELECT count(*) AS n FROM a LIMIT 1 BY RANK WITH OPTION 'nprobe=3') INTERVAL(ts, 1, MINUTE) ORDER BY n",
+			current: []string{"t"}, old: []string{"t"}},
+		{name: "page_wrapper_rank_option", query: "((WITH a AS (SELECT 2 AS x UNION ALL SELECT 1 AS x) SELECT x FROM a) LIMIT 1 BY RANK WITH OPTION 'nprobe=3') ORDER BY x"},
+		{name: "page_lock", query: "(WITH a AS (SELECT x FROM s) SELECT x FROM a LIMIT 1 FOR UPDATE) ORDER BY x",
+			current: []string{"s"}, oldErr: "the old rules merge the ORDER BY and LIMIT clauses of a parenthesized WITH query into one"},
 		{name: "masked_subquery_frame", query: "WITH s AS (SELECT 3 AS x) SELECT * FROM (WITH a AS (SELECT * FROM t WHERE x IN (SELECT x FROM s)), s AS (SELECT 2 AS x) SELECT * FROM a) w",
 			current: []string{"t"}, oldErr: "s reads a table or view by the old rules and a CTE by the current ones"},
 	} {

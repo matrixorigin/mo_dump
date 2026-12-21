@@ -57,8 +57,11 @@ type viewCTE struct {
 	recursive bool
 	// Current rules: the enclosing definition this declaration displaced.
 	shadowed *viewCTE
-	visiting bool
-	done     bool
+	// shadowed was declared in the same frame, by an earlier WITH of the
+	// same chain of parenthesized queries.
+	overwrote bool
+	visiting  bool
+	done      bool
 }
 
 func (c *viewCTE) masked(name string) bool {
@@ -75,6 +78,8 @@ type viewCTEScope struct {
 	parent   *viewCTEScope
 	bindings map[string]*viewCTE
 	active   *viewCTE
+	// Every WITH of the query's chain is declared in this one frame.
+	oneFrame bool
 	// The CTEs whose bodies enclose this scope, innermost first.
 	owners *viewCTEOwner
 }
@@ -95,13 +100,18 @@ func newViewCTEScope(parent *viewCTEScope) *viewCTEScope {
 
 // lookup resolves an unqualified relation name to a CTE by the old rules, or
 // returns nil for a catalog relation. A name masked by a later declaration of
-// the same WITH is a catalog relation.
+// the same WITH is a catalog relation. A nonrecursive CTE whose body encloses
+// the lookup is not in scope there, so the lookup goes on outward (findCTE);
+// the one being bound is returned for the caller to refuse.
 func (s *viewCTEScope) lookup(name string) *viewCTE {
-	for ; s != nil; s = s.parent {
-		if s.active.masked(name) {
+	for scope := s; scope != nil; scope = scope.parent {
+		if scope.active.masked(name) {
 			return nil
 		}
-		if binding := s.bindings[name]; binding != nil {
+		if binding := scope.bindings[name]; binding != nil {
+			if !binding.recursive && binding != s.active && s.inBinding(binding) {
+				continue
+			}
 			return binding
 		}
 	}
@@ -251,8 +261,18 @@ func (c *viewReferenceCollector) cteReferences(binding *viewCTE) error {
 		return fmt.Errorf("expected query in CTE %s", binding.name)
 	}
 	if c.current {
+		if binding.recursive {
+			if statements := recursiveMembers(query, binding.name, true); statements != nil {
+				return c.currentRecursiveBody(query, statements, scope, binding)
+			}
+		}
 		// The current rules bind the whole body, wrappers included.
 		return c.selectInScope(query, scope)
+	}
+	if binding.recursive && (recursiveMembers(query, binding.name, false) == nil) != (recursiveMembers(query, binding.name, true) == nil) {
+		// The old server counts a qualified name as the recursion, and
+		// looks through no parenthesized member.
+		c.change("the old and the current rules split the body of recursive CTE " + binding.name + " differently")
 	}
 	// bindCte calls getSelectTree before binding the body: discarded CTE
 	// entry wrappers contribute neither WITH nor tails. This is distinct
@@ -267,7 +287,125 @@ func (c *viewReferenceCollector) cteReferences(binding *viewCTE) error {
 		}
 		query = paren.Select
 	}
+	if binding.recursive {
+		if statements := recursiveMembers(query, binding.name, false); statements != nil {
+			// bindRecursiveCte binds the anchor and each member as a query of
+			// its own, without the body's WITH and clauses.
+			for _, statement := range statements {
+				if err := c.selectInScope(&tree.Select{Select: statement}, newViewCTEScope(scope)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}
 	return c.selectInScope(query, scope)
+}
+
+// currentRecursiveBody binds the body of a recursive CTE as the current
+// bindRecursiveCte does: the WITH of every query of the body's chain is
+// declared on one scope of its own, which knows the recursion only as an
+// owner, so its CTEs see no mask of the recursion. The anchor and each member
+// bind below it as a query of their own, with the recursion active. The
+// body's other clauses hold no relation.
+func (c *viewReferenceCollector) currentRecursiveBody(query *tree.Select, statements []tree.SelectStatement, scope *viewCTEScope, binding *viewCTE) error {
+	scope.active = nil
+	if binding.scope != nil {
+		scope.active = binding.scope.active
+	}
+	scope.oneFrame = true
+	for layer := query; ; {
+		if layer.With != nil {
+			scope = c.viewScopeForWith(layer, scope)
+		}
+		paren, ok := layer.Select.(*tree.ParenSelect)
+		if !ok || paren.Select == nil {
+			break
+		}
+		layer = paren.Select
+	}
+	for _, statement := range statements {
+		member := newViewCTEScope(scope)
+		member.active = binding
+		if err := c.selectInScope(&tree.Select{Select: statement}, member); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// recursiveMembers returns the anchor and the recursive members that the
+// server binds the body of a recursive CTE as (bindCte, checkRecursiveCTE),
+// or nil when it binds the body as one query. Each level of a left-deep
+// UNION whose right query reads the CTE in its first FROM item adds a
+// member. The current server looks through a parenthesized right query,
+// whose WITH may declare the name again, and binds a body whose own WITH
+// declares the name as an ordinary CTE (bodyWithDeclaresName).
+func recursiveMembers(query *tree.Select, name string, current bool) []tree.SelectStatement {
+	shadowed := false
+	for {
+		shadowed = shadowed || (current && withDeclares(query.With, name))
+		paren, ok := query.Select.(*tree.ParenSelect)
+		if !ok || paren.Select == nil {
+			break
+		}
+		query = paren.Select
+	}
+	if shadowed {
+		return nil
+	}
+	var members []tree.SelectStatement
+	left := query.Select
+	for {
+		union, ok := left.(*tree.UnionClause)
+		if !ok || union.Type != tree.UNION {
+			break
+		}
+		right, rightShadowed := union.Right, false
+		for current {
+			paren, ok := right.(*tree.ParenSelect)
+			if !ok || paren.Select == nil {
+				break
+			}
+			rightShadowed = rightShadowed || withDeclares(paren.Select.With, name)
+			right = paren.Select.Select
+		}
+		clause, ok := right.(*tree.SelectClause)
+		if !ok || clause.From == nil || len(clause.From.Tables) == 0 ||
+			recursiveReads(clause.From.Tables[0], name, current, rightShadowed) != 1 {
+			break
+		}
+		members = append(members, union.Right)
+		left = union.Left
+	}
+	if members == nil {
+		return nil
+	}
+	return append([]tree.SelectStatement{left}, members...)
+}
+
+// recursiveReads counts the reads of a recursive CTE in a FROM item
+// (checkRecursiveTable). The current server counts unqualified names only.
+func recursiveReads(table tree.TableExpr, name string, current, shadowed bool) int {
+	switch node := table.(type) {
+	case *tree.TableName:
+		if string(node.ObjectName) != name || (current && (shadowed || node.SchemaName != "")) {
+			return 0
+		}
+		return 1
+	case *tree.JoinTableExpr:
+		return recursiveReads(node.Left, name, current, shadowed) + recursiveReads(node.Right, name, current, shadowed)
+	case *tree.ParenTableExpr:
+		return recursiveReads(node.Expr, name, current, shadowed)
+	case *tree.AliasedTableExpr:
+		return recursiveReads(node.Expr, name, current, shadowed)
+	}
+	return 0
+}
+
+// withDeclares reports whether a WITH declares a CTE of that name.
+func withDeclares(with *tree.With, name string) bool {
+	return with != nil && slices.ContainsFunc(with.CTEs, func(cte *tree.CTE) bool { return string(cte.Name.Alias) == name })
 }
 
 func (c *viewReferenceCollector) selectReferences(query *tree.Select, parent *viewCTEScope) error {

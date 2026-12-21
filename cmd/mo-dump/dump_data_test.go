@@ -133,3 +133,32 @@ func TestDumpDataWholeDatabaseScript(t *testing.T) {
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 }
+
+// TestReadSelectionKeepsEachDatabaseSelection pins that each database keeps
+// its own selected objects: the lookup of a later database must not rewrite
+// the selection already read for an earlier one. a.x is a table and b.x a
+// view; both must be dumped with their own kinds.
+func TestReadSelectionKeepsEachDatabaseSelection(t *testing.T) {
+	ctx := context.Background()
+	_, mock := exportTestDB(t)
+	// Only what each lookup returns matters here, not when it runs.
+	mock.MatchExpectationsInOrder(false)
+	for _, db := range []struct{ name, kind string }{{"a", catalog.SystemOrdinaryRel}, {"b", catalog.SystemViewRel}} {
+		mock.ExpectQuery("select datname, dat_type from mo_catalog.mo_database where datname = ?" + dbScopePredicate).WithArgs(db.name).
+			WillReturnRows(sqlmock.NewRows([]string{"datname", "dat_type"}).AddRow(db.name, ""))
+		mock.ExpectQuery("select relname,relkind from mo_catalog.mo_tables where reldatabase = ?"+tablesScopePredicate+hiddenHelpersFor(false)+" and relname in (?)").WithArgs(db.name, db.name, "x").
+			WillReturnRows(sqlmock.NewRows([]string{"relname", "relkind"}).AddRow("x", db.kind))
+	}
+	mock.ExpectQuery("select relname,viewdef from mo_catalog.mo_tables where reldatabase = ? and relkind = 'v' and account_id = current_account_id() and relname in (?)").WithArgs("b", "x").
+		WillReturnRows(sqlmock.NewRows([]string{"relname", "viewdef"}).
+			AddRow("x", viewDefinitionJSON(t, "b", "CREATE VIEW x AS SELECT 1 AS n", "")))
+
+	opt := Options{dbs: []string{"a", "b"}, tables: Tables{{Name: "x"}}}
+	databases, views, err := opt.readSelection(ctx)
+	require.NoError(t, err)
+	require.Len(t, databases, 2)
+	require.Equal(t, Tables{{"x", catalog.SystemOrdinaryRel}}, databases[0].tables)
+	require.Equal(t, Tables{{"x", catalog.SystemViewRel}}, databases[1].tables)
+	require.Len(t, views, 1)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
