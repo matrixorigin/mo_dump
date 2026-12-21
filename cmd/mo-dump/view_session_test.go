@@ -106,6 +106,15 @@ func TestShowDumpViewIntoSession(t *testing.T) {
 			wantErr: "view src.v: without database src, its names would bind other objects"},
 		{name: "column_table_cte", create: "CREATE VIEW src.v AS WITH person AS (SELECT 1 AS id) SELECT src.person.id FROM src.person p, person", defaultDatabase: "src",
 			wantErr: "view src.v: without database src, its names would bind other objects"},
+		// UNPIVOT carries its alias outside AliasClause; the alias binds
+		// src.p.id no more, p.id it does.
+		{name: "column_table_unpivot_alias", defaultDatabase: "src",
+			create: "CREATE VIEW src.v AS SELECT src.p.id FROM src.p WHERE EXISTS (SELECT 1 FROM src.q " +
+				"UNPIVOT (id FOR k IN (x)) AS p WHERE src.p.id = 1)",
+			wantErr: "view src.v: without database src, its names would bind other objects"},
+		{name: "column_table_unpivot_source", defaultDatabase: "src",
+			create: "CREATE VIEW src.v AS SELECT src.p.id FROM src.p WHERE EXISTS (SELECT 1 FROM other.p UNPIVOT (id FOR k IN (x)) AS u)",
+			want:   "CREATE VIEW v AS SELECT p.id FROM p WHERE EXISTS (SELECT 1 FROM other.p UNPIVOT (id FOR k IN (x)) AS u)"},
 		// An alias hides the name of the table it renames.
 		{name: "column_table_of_other_database_aliased", defaultDatabase: "src",
 			create: "CREATE VIEW src.v AS SELECT src.person.id FROM src.person JOIN other.person AS o ON o.id = src.person.id",

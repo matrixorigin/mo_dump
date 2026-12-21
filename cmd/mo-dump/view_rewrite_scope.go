@@ -204,6 +204,11 @@ func fromRelations(value reflect.Value, ctes []string, database string, lowerCas
 				}
 			case *tree.AliasClause:
 				names = append(names, string(node.Alias))
+			case *tree.UnpivotTableExpr:
+				// UNPIVOT keeps its alias outside an AliasClause, and binds
+				// its source in a context of its own: only the alias is seen.
+				names = append(names, string(node.Alias))
+				return
 			}
 			visit(value.Elem())
 		case reflect.Struct:
