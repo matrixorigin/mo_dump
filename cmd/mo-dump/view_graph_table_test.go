@@ -55,6 +55,9 @@ func TestViewReferencesGraphTable(t *testing.T) {
 			[]viewName{{"db", "g"}, {"db", "w"}}},
 		{"path_length", "SELECT * FROM GRAPH_TABLE(g MATCH p = (a IS person)-[IS knows]->{1,3}(b IS person) COLUMNS (b.id AS id, PATH_LENGTH(p) AS n))",
 			[]viewName{{"db", "g"}}},
+		{"any_shortest", "SELECT * FROM GRAPH_TABLE(g MATCH p = ANY SHORTEST (a IS person WHERE a.id IN (SELECT id FROM other.w))-[IS knows]->+(b IS person) COLUMNS (b.id AS id, PATH_LENGTH(p) AS n))",
+			[]viewName{{"db", "g"}, {"other", "w"}}},
+		{"any_shortest_unbounded", "SELECT * FROM GRAPH_TABLE(g MATCH ANY SHORTEST (a)-*(b) COLUMNS (a.id AS id, b.id AS peer))", []viewName{{"db", "g"}}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			analysis, err := analyzeDumpView(context.Background(),
