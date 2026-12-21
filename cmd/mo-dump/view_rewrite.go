@@ -227,8 +227,16 @@ func withoutDatabase(ddl, sqlMode, database string, lowerCaseTableNames int64) (
 	var out strings.Builder
 	last, removed := 0, 0
 	for i, token := range tokens {
-		if token.id == mysql.STRING || i+2 >= len(tokens) || tokens[i+1].id != '.' || (i > 0 && tokens[i-1].id == '.') ||
-			!sameDatabaseName(token.text, database, lowerCaseTableNames) {
+		if token.id == mysql.STRING || i+2 >= len(tokens) || tokens[i+1].id != '.' || (i > 0 && tokens[i-1].id == '.') {
+			continue
+		}
+		// db.table.column qualifies a column, whose database the server
+		// compares otherwise than a relation's.
+		same := sameDatabaseName
+		if i+3 < len(tokens) && tokens[i+3].id == '.' {
+			same = sameColumnDatabase
+		}
+		if !same(token.text, database, lowerCaseTableNames) {
 			continue
 		}
 		out.WriteString(ddl[last:token.start])
@@ -286,8 +294,6 @@ func databaseQualifiers(value reflect.Value, database string, lowerCaseTableName
 					return 1 + databaseQualifiers(reflect.ValueOf(node.AtTsExpr), database, lowerCaseTableNames)
 				}
 			case *tree.UnresolvedName:
-				// A column whose qualifier the token pass leaves, as SRC.t.id
-				// with 2, is counted too: the counts then differ.
 				if qualifier, _, ok := columnQualifiers(node); ok && sameColumnDatabase(qualifier, database, lowerCaseTableNames) {
 					return 1
 				}

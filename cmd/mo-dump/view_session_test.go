@@ -80,10 +80,12 @@ func TestShowDumpViewIntoSession(t *testing.T) {
 			want: "CREATE VIEW v AS SELECT id FROM t JOIN Src.t AS o USING (id)"},
 		{name: "mode2_default_other_spelling", create: "CREATE VIEW Src.v AS SELECT id FROM t", database: "Src", defaultDatabase: "src", lower: 2,
 			wantErr: "view Src.v resolves unqualified names in database src"},
-		// But it folds the database of a column: SRC.t.id reads src.t, which
-		// moves to the session's database, where SRC.t.id cannot follow.
+		// But it folds the database of a column: SRC.t.id reads src.t and
+		// moves with it, unless a table t of another database could take it.
 		{name: "mode2_column_other_spelling", create: "CREATE VIEW src.v AS SELECT SRC.t.id FROM src.t", defaultDatabase: "src", lower: 2,
-			wantErr: "view src.v: cannot remove database src from its names"},
+			want: "CREATE VIEW v AS SELECT t.id FROM t"},
+		{name: "mode2_column_other_database_table", create: "CREATE VIEW src.v AS SELECT src.t.id FROM Src.t", defaultDatabase: "src", lower: 2,
+			wantErr: "view src.v: without database src, its names would bind other objects"},
 		// After a dot the server scans a name, even one spelled like a
 		// keyword, also across a comment.
 		{name: "keyword_after_dot", create: "CREATE VIEW src.v AS SELECT t.begin, t . /* c */ end, src.t.id FROM src.t AS t", defaultDatabase: "src",
@@ -115,6 +117,11 @@ func TestShowDumpViewIntoSession(t *testing.T) {
 		{name: "column_table_unpivot_alias", defaultDatabase: "src",
 			create: "CREATE VIEW src.v AS SELECT src.p.id FROM src.p WHERE EXISTS (SELECT 1 FROM src.q " +
 				"UNPIVOT (id FOR k IN (x)) AS p WHERE src.p.id = 1)",
+			wantErr: "view src.v: without database src, its names would bind other objects"},
+		// The source of UNPIVOT binds its own names before the alias.
+		{name: "column_table_in_unpivot_source", defaultDatabase: "src",
+			create: "CREATE VIEW src.v AS SELECT id FROM src.p WHERE EXISTS (SELECT 1 FROM (other.p JOIN src.q ON src.p.id = q.x) " +
+				"UNPIVOT (amount FOR k IN (x)) AS u)",
 			wantErr: "view src.v: without database src, its names would bind other objects"},
 		{name: "column_table_unpivot_source", defaultDatabase: "src",
 			create: "CREATE VIEW src.v AS SELECT src.p.id FROM src.p WHERE EXISTS (SELECT 1 FROM other.p UNPIVOT (id FOR k IN (x)) AS u)",

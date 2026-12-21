@@ -104,6 +104,11 @@ func strippedNameShadowed(created *tree.CreateView, database string, lowerCaseTa
 				return
 			case *tree.SelectClause:
 				relations = appendNames(relations, fromRelations(reflect.ValueOf(node.From), ctes, database, lowerCaseTableNames))
+			case *tree.UnpivotTableExpr:
+				// The source of UNPIVOT is bound in a context of its own,
+				// where its relations are seen by its join conditions.
+				visit(reflect.ValueOf(node.Source), ctes, appendNames(relations, fromRelations(reflect.ValueOf(node.Source), ctes, database, lowerCaseTableNames)))
+				return
 			}
 			visit(value.Elem(), ctes, relations)
 		case reflect.Struct:
