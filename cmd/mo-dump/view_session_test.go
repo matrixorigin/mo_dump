@@ -515,3 +515,24 @@ func TestViewLegacyJSONTableFunction(t *testing.T) {
 	require.NoError(t, showDumpView(sinkOver(&buf), view, viewSQLMode{lowerCaseTableNames: 1}))
 	require.Contains(t, buf.String(), "\nCREATE VIEW v AS SELECT json_table(t.id) AS x FROM t;")
 }
+
+// The current parser also reserves other words that servers before it
+// accepted as names of SQL functions. A call keeps its persisted spelling,
+// and the same word as a name, which parses today, stays as it is.
+func TestViewLegacyKeywordFunction(t *testing.T) {
+	for _, word := range legacyFunctionWords {
+		create := "CREATE VIEW v AS SELECT " + word + "(id) AS x, " + strings.ToUpper(word) + " () AS y FROM t"
+		view := dumpView{name: viewName{"src", "v"}, create: create}
+		analysis, err := analyzeDumpView(context.Background(), view, viewSQLMode{lowerCaseTableNames: 1})
+		require.NoError(t, err, word)
+		require.Equal(t, map[viewName]struct{}{{"src", "t"}: {}}, analysis.references, word)
+		var buf bytes.Buffer
+		require.NoError(t, showDumpView(sinkOver(&buf), view, viewSQLMode{lowerCaseTableNames: 1}), word)
+		require.Contains(t, buf.String(), "\n"+create+";", word)
+	}
+	view := dumpView{name: viewName{"src", "v"}, intoSession: true,
+		create: "CREATE VIEW src.v AS SELECT path(src.t.path) AS x, t.nested FROM src.t WHERE error(1) = 0"}
+	var buf bytes.Buffer
+	require.NoError(t, showDumpView(sinkOver(&buf), view, viewSQLMode{lowerCaseTableNames: 1}))
+	require.Contains(t, buf.String(), "\nCREATE VIEW v AS SELECT path(t.path) AS x, t.nested FROM t WHERE error(1) = 0;")
+}

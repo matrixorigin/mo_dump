@@ -54,30 +54,58 @@ func scanViewTokens(ddl string, sqlMode string) ([]viewToken, bool) {
 	}
 }
 
-// legacyJSONTableDDL rewrites a statement of a server before JSON_TABLE
-// support for the current parser, which reserves json_table and reads it only
-// as JSON_TABLE( ... ). Where the word names a relation or a column it is
-// quoted: the quoted name binds the same object on both. Where it calls a SQL
-// function of that name, no spelling parses today. There a placeholder takes
-// its place, and calls maps each placeholder to the word it stands for.
-func legacyJSONTableDDL(ctx context.Context, ddl, sqlMode string, lowerCaseTableNames int64) (rewritten string, calls map[string]string, ok bool) {
+// legacyFunctionWords are the words that servers since 9dfe5c1be92e, the
+// parser of mo_dump before property graphs, accepted as the name of a SQL
+// function and the current parser reserves where a call is: word( ... )
+// fails, though the word still parses as any other name. JSON_TABLE is
+// reserved everywhere and handled on its own. The list was found by parsing
+// a call, a column, a table, an alias, a CTE and a view named by each word of
+// both keyword tables with both parsers; extend it when the parser moves.
+var legacyFunctionWords = []string{
+	"aggregate", "bf16", "bitmap_construct_agg", "bitmap_or_agg", "combinefunc", "cumpositivestreak", "cumrank",
+	"dema", "ema", "error", "ewmcorr", "ewmcov", "ewmmean", "ewmstd", "ewmvar", "finalfunc", "float16", "hive",
+	"ignored", "initcond", "initfunc", "kama", "max_bad_records", "mfinalfunc", "minitcond", "minvfunc",
+	"mmaxdrawdown", "mrank", "msfunc", "mstype", "nested", "nextfunc", "ordinality", "path",
+	"quantileexactweighted", "sfunc", "sma", "stype", "t3", "tema", "tmrank", "token_filter", "trima",
+	"vecf4", "vecf8", "wilder", "wma",
+}
+
+// legacyKeywordDDL rewrites a statement of an older server for the current
+// parser, which reserves words that it accepted as names: json_table, which
+// the current parser reads only as JSON_TABLE( ... ), and the words of
+// legacyFunctionWords where they are called. Where json_table names a
+// relation or a column it is quoted: the quoted name binds the same object on
+// both. Where a word calls a SQL function, no spelling parses today. There a
+// placeholder takes its place, and calls maps each placeholder to the word it
+// stands for.
+func legacyKeywordDDL(ctx context.Context, ddl, sqlMode string, lowerCaseTableNames int64) (rewritten string, calls map[string]string, ok bool) {
 	tokens, ok := scanViewTokens(ddl, sqlMode)
 	if !ok {
 		return ddl, nil, false
 	}
-	prefix := "modump_json_table_"
+	prefix := "modump_legacy_"
 	for strings.Contains(strings.ToLower(ddl), prefix) {
 		prefix += "_"
+	}
+	reserved := func(i int) bool {
+		token := tokens[i]
+		if token.id == mysql.ID || token.id == mysql.QUOTE_ID || token.id == mysql.STRING {
+			return false
+		}
+		if token.id == mysql.JSON_TABLE {
+			return !jsonTableCall(tokens, i)
+		}
+		return i+1 < len(tokens) && tokens[i+1].id == '(' && slices.Contains(legacyFunctionWords, strings.ToLower(token.text))
 	}
 	rewrite := func(replace func(placeholder, word string) string) (string, bool) {
 		var out strings.Builder
 		last, count := 0, 0
 		for i, token := range tokens {
-			if token.id != mysql.JSON_TABLE || jsonTableCall(tokens, i) {
+			if !reserved(i) {
 				continue
 			}
 			word := ddl[token.start:token.end]
-			if !strings.EqualFold(word, "json_table") {
+			if !strings.EqualFold(word, token.text) {
 				return ddl, false
 			}
 			out.WriteString(ddl[last:token.start])
@@ -143,7 +171,7 @@ func calledFunctions(value reflect.Value, names map[string]bool) {
 }
 
 // restoredDDL returns a statement as the dump writes it: the placeholders of
-// legacyJSONTableDDL become the persisted function name again.
+// legacyKeywordDDL become the persisted function name again.
 func (analysis viewAnalysis) restoredDDL(ddl string) string {
 	for placeholder, word := range analysis.legacyCalls {
 		ddl = strings.ReplaceAll(ddl, placeholder, word)
