@@ -42,7 +42,13 @@ func scanViewTokens(ddl string, sqlMode string) ([]viewToken, bool) {
 	defer mysql.PutScanner(scanner)
 	var tokens []viewToken
 	for {
-		id, text := scanner.Scan()
+		// Like the server's lexer, the token after a dot is scanned as a
+		// name, even one spelled like a keyword: t.begin.
+		scan := scanner.Scan
+		if len(tokens) > 0 && tokens[len(tokens)-1].id == '.' {
+			scan = scanner.ScanAfterDot
+		}
+		id, text := scan()
 		if id == 0 {
 			return tokens, true
 		}
@@ -227,7 +233,7 @@ func withoutDatabase(ddl, sqlMode, database string, lowerCaseTableNames int64) (
 		}
 		out.WriteString(ddl[last:token.start])
 		last = tokens[i+1].end
-		if name := tokens[i+2]; name.id != mysql.ID && name.id != mysql.QUOTE_ID {
+		if name := tokens[i+2]; !scannedAsName(ddl[name.start:name.end], sqlMode) {
 			out.WriteString(ddl[last:name.start])
 			out.WriteString(quoteIdentifier(ddl[name.start:name.end]))
 			last = name.end
@@ -236,6 +242,15 @@ func withoutDatabase(ddl, sqlMode, database string, lowerCaseTableNames int64) (
 	}
 	out.WriteString(ddl[last:])
 	return out.String(), removed, true
+}
+
+// scannedAsName reports whether text, which followed a dot, is still a name
+// without the dot: a keyword such as json_table is not.
+func scannedAsName(text, sqlMode string) bool {
+	scanner := mysql.NewScannerWithSQLMode(dialect.MYSQL, text, mysql.ParseSQLModeFlags(sqlMode))
+	defer mysql.PutScanner(scanner)
+	id, _ := scanner.Scan()
+	return (id == mysql.ID || id == mysql.QUOTE_ID) && scanner.Pos == len(text)
 }
 
 // columnQualifiers returns the database and the table of a column given as

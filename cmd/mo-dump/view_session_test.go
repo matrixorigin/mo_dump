@@ -84,6 +84,10 @@ func TestShowDumpViewIntoSession(t *testing.T) {
 		// moves to the session's database, where SRC.t.id cannot follow.
 		{name: "mode2_column_other_spelling", create: "CREATE VIEW src.v AS SELECT SRC.t.id FROM src.t", defaultDatabase: "src", lower: 2,
 			wantErr: "view src.v: cannot remove database src from its names"},
+		// After a dot the server scans a name, even one spelled like a
+		// keyword, also across a comment.
+		{name: "keyword_after_dot", create: "CREATE VIEW src.v AS SELECT t.begin, t . /* c */ end, src.t.id FROM src.t AS t", defaultDatabase: "src",
+			want: "CREATE VIEW v AS SELECT t.begin, t . /* c */ end, t.id FROM t AS t"},
 		// An alias spelled like the database qualifies a column; removing it
 		// could bind the column elsewhere.
 		{name: "alias_named_like_database", create: "CREATE VIEW src.v AS SELECT src.id FROM src.person src", defaultDatabase: "src",
