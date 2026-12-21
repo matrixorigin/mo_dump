@@ -52,7 +52,7 @@ func analyzeView(ctx context.Context, database, ddl string, mode viewSQLMode) (v
 	var legacyCalls map[string]string
 	statements, err := mysql.ParseWithSQLMode(ctx, ddl, mode.lowerCaseTableNames, sqlMode)
 	if err != nil {
-		rewritten, calls, changed := legacyJSONTableDDL(ctx, ddl, sqlMode, mode.lowerCaseTableNames)
+		rewritten, calls, changed := legacyKeywordDDL(ctx, ddl, sqlMode, mode.lowerCaseTableNames)
 		if !changed {
 			return viewAnalysis{}, err
 		}

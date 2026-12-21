@@ -7,7 +7,7 @@ replace github.com/fagongzi/goetty/v2 => github.com/matrixorigin/goetty/v2 v2.0.
 require (
 	github.com/DATA-DOG/go-sqlmock v1.5.0
 	github.com/go-sql-driver/mysql v1.9.3
-	github.com/matrixorigin/matrixone v0.7.1-0.20261220213308-cd043e9a7bd4
+	github.com/matrixorigin/matrixone v0.7.1-0.20261221035549-9940be973265
 	github.com/stretchr/testify v1.11.1
 )
 
@@ -134,7 +134,3 @@ require (
 )
 
 replace github.com/elastic/gosigar => github.com/matrixorigin/gosigar v0.14.3-0.20241204071856-40aab500bfac
-
-// The parser of matrixorigin/matrixone#35316 (ANY SHORTEST), approved and not merged yet;
-// move the require above to its merge commit and drop this line once it merges.
-replace github.com/matrixorigin/matrixone => github.com/zuyu/matrixone v0.0.0-20261221013014-6ac826063c69

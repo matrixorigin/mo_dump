@@ -170,6 +170,14 @@ func (c *viewReferenceCollector) walk(value reflect.Value, scope *viewCTEScope) 
 		case tree.SampleExpr:
 			columns, _ := node.GetColumns()
 			return c.walk(reflect.ValueOf(columns), scope)
+		case *tree.FuncExpr:
+			// The server reads the sequence of NEXTVAL, CURRVAL and SETVAL
+			// in the view's saved default database, whatever the argument
+			// names: base_binder passes that database to the call.
+			if name, ok := node.Func.FunctionReference.(*tree.UnresolvedName); ok && name.NumParts == 1 && name.CStrParts[0] != nil &&
+				slices.Contains([]string{"nextval", "currval", "setval"}, strings.ToLower(name.CStrParts[0].Origin())) {
+				c.usesDefaultDatabase = true
+			}
 		case *tree.GraphTable:
 			// GRAPH_TABLE names its graph without a database, and the server
 			// binds it in the view's default database. Graphs are dumped

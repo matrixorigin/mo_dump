@@ -74,6 +74,39 @@ func TestShowDumpViewIntoSession(t *testing.T) {
 			want: "CREATE VIEW v AS SELECT id FROM `σ`.t"},
 		{name: "self_qualified_case_sensitive", create: "CREATE VIEW src.v AS SELECT id FROM SRC.person", defaultDatabase: "src",
 			want: "CREATE VIEW v AS SELECT id FROM SRC.person"},
+		// With 2 the server looks relations up by the database spelling as
+		// written: Src and src are two databases, as after a change from 0.
+		{name: "mode2_other_spelling_is_other_database", create: "CREATE VIEW src.v AS SELECT id FROM Src.t", defaultDatabase: "src", lower: 2,
+			want: "CREATE VIEW v AS SELECT id FROM Src.t"},
+		{name: "mode2_own_spelling", create: "CREATE VIEW src.v AS SELECT id FROM src.t JOIN Src.t AS o USING (id)", defaultDatabase: "src", lower: 2,
+			want: "CREATE VIEW v AS SELECT id FROM t JOIN Src.t AS o USING (id)"},
+		{name: "mode2_default_other_spelling", create: "CREATE VIEW Src.v AS SELECT id FROM t", database: "Src", defaultDatabase: "src", lower: 2,
+			wantErr: "view Src.v resolves unqualified names in database src"},
+		// But it folds the database of a column: SRC.t.id reads src.t and
+		// moves with it, unless a table t of another database could take it.
+		{name: "mode2_column_other_spelling", create: "CREATE VIEW src.v AS SELECT SRC.t.id FROM src.t", defaultDatabase: "src", lower: 2,
+			want: "CREATE VIEW v AS SELECT t.id FROM t"},
+		// Removing a qualifier must not join the words around it: not`src`.t
+		// would become nott.
+		{name: "qualifier_between_words", create: "CREATE VIEW src.v AS SELECT t.id FROM src.t CROSS JOIN src.t AS nott WHERE not`src`.t.flag",
+			defaultDatabase: "src", want: "CREATE VIEW v AS SELECT t.id FROM t CROSS JOIN t AS nott WHERE not t.flag"},
+		{name: "mode2_qualifier_between_words", create: "CREATE VIEW src.v AS SELECT t.id FROM src.t CROSS JOIN src.t AS nott WHERE not`SRC`.t.flag",
+			defaultDatabase: "src", lower: 2, want: "CREATE VIEW v AS SELECT t.id FROM t CROSS JOIN t AS nott WHERE not t.flag"},
+		// Nor turn the operators around it into a comment.
+		{name: "qualifier_between_minus_signs", create: "CREATE VIEW src.v AS SELECT t.id FROM src.t WHERE 1--src. t.flag\n= 2",
+			defaultDatabase: "src", wantErr: "view src.v: cannot remove database src from its names"},
+		{name: "qualifier_between_slashes", create: "CREATE VIEW src.v AS SELECT t.id FROM src.t WHERE 2/src./* x */t.flag\n= 2",
+			defaultDatabase: "src", wantErr: "view src.v: cannot remove database src from its names"},
+		// Or let the server's removal of a block comment do so; here the
+		// executable comment hides the block comment until src is gone.
+		{name: "qualifier_before_stored_comment", create: "CREATE VIEW src.v AS SELECT t.id FROM src.t WHERE 1--src/*!50000 ./* x */t.flag\n= src */.t.id",
+			defaultDatabase: "src", wantErr: "view src.v: cannot remove database src from its names"},
+		{name: "mode2_column_other_database_table", create: "CREATE VIEW src.v AS SELECT src.t.id FROM Src.t", defaultDatabase: "src", lower: 2,
+			wantErr: "view src.v: without database src, its names would bind other objects"},
+		// After a dot the server scans a name, even one spelled like a
+		// keyword, also across a comment.
+		{name: "keyword_after_dot", create: "CREATE VIEW src.v AS SELECT t.begin, t . /* c */ end, src.t.id FROM src.t AS t", defaultDatabase: "src",
+			want: "CREATE VIEW v AS SELECT t.begin, t . /* c */ end, t.id FROM t AS t"},
 		// An alias spelled like the database qualifies a column; removing it
 		// could bind the column elsewhere.
 		{name: "alias_named_like_database", create: "CREATE VIEW src.v AS SELECT src.id FROM src.person src", defaultDatabase: "src",
@@ -96,6 +129,20 @@ func TestShowDumpViewIntoSession(t *testing.T) {
 			wantErr: "view src.v: without database src, its names would bind other objects"},
 		{name: "column_table_cte", create: "CREATE VIEW src.v AS WITH person AS (SELECT 1 AS id) SELECT src.person.id FROM src.person p, person", defaultDatabase: "src",
 			wantErr: "view src.v: without database src, its names would bind other objects"},
+		// UNPIVOT carries its alias outside AliasClause; the alias binds
+		// src.p.id no more, p.id it does.
+		{name: "column_table_unpivot_alias", defaultDatabase: "src",
+			create: "CREATE VIEW src.v AS SELECT src.p.id FROM src.p WHERE EXISTS (SELECT 1 FROM src.q " +
+				"UNPIVOT (id FOR k IN (x)) AS p WHERE src.p.id = 1)",
+			wantErr: "view src.v: without database src, its names would bind other objects"},
+		// The source of UNPIVOT binds its own names before the alias.
+		{name: "column_table_in_unpivot_source", defaultDatabase: "src",
+			create: "CREATE VIEW src.v AS SELECT id FROM src.p WHERE EXISTS (SELECT 1 FROM (other.p JOIN src.q ON src.p.id = q.x) " +
+				"UNPIVOT (amount FOR k IN (x)) AS u)",
+			wantErr: "view src.v: without database src, its names would bind other objects"},
+		{name: "column_table_unpivot_source", defaultDatabase: "src",
+			create: "CREATE VIEW src.v AS SELECT src.p.id FROM src.p WHERE EXISTS (SELECT 1 FROM other.p UNPIVOT (id FOR k IN (x)) AS u)",
+			want:   "CREATE VIEW v AS SELECT p.id FROM p WHERE EXISTS (SELECT 1 FROM other.p UNPIVOT (id FOR k IN (x)) AS u)"},
 		// An alias hides the name of the table it renames.
 		{name: "column_table_of_other_database_aliased", defaultDatabase: "src",
 			create: "CREATE VIEW src.v AS SELECT src.person.id FROM src.person JOIN other.person AS o ON o.id = src.person.id",
@@ -356,6 +403,14 @@ func TestShowDumpViewIntoSession(t *testing.T) {
 			wantErr: "view src.v resolves unqualified names in database other"},
 		{name: "case_sensitive_default", create: "CREATE VIEW src.v AS SELECT id FROM person", defaultDatabase: "SRC",
 			wantErr: "view src.v resolves unqualified names in database SRC"},
+		// The server reads a sequence of a stored view in its saved default
+		// database, whatever the call's argument.
+		{name: "sequence_other_default", create: "CREATE VIEW src.v AS SELECT nextval('s') AS n", defaultDatabase: "other",
+			wantErr: "view src.v resolves unqualified names in database other"},
+		{name: "sequence_spelling_other_default", create: "CREATE VIEW src.v AS SELECT 1 AS n FROM other.t1 WHERE SetVal('s', 5) > 0 OR CURRVAL('s') > 0",
+			defaultDatabase: "other", wantErr: "view src.v resolves unqualified names in database other"},
+		{name: "sequence_own_default", create: "CREATE VIEW src.v AS SELECT nextval('s') AS n", defaultDatabase: "src",
+			want: "CREATE VIEW v AS SELECT nextval('s') AS n"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			lower := tt.lower
@@ -530,4 +585,25 @@ func TestViewLegacyJSONTableFunction(t *testing.T) {
 	var buf bytes.Buffer
 	require.NoError(t, showDumpView(sinkOver(&buf), view, viewSQLMode{lowerCaseTableNames: 1}))
 	require.Contains(t, buf.String(), "\nCREATE VIEW v AS SELECT json_table(t.id) AS x FROM t;")
+}
+
+// The current parser also reserves other words that servers before it
+// accepted as names of SQL functions. A call keeps its persisted spelling,
+// and the same word as a name, which parses today, stays as it is.
+func TestViewLegacyKeywordFunction(t *testing.T) {
+	for _, word := range legacyFunctionWords {
+		create := "CREATE VIEW v AS SELECT " + word + "(id) AS x, " + strings.ToUpper(word) + " () AS y FROM t"
+		view := dumpView{name: viewName{"src", "v"}, create: create}
+		analysis, err := analyzeDumpView(context.Background(), view, viewSQLMode{lowerCaseTableNames: 1})
+		require.NoError(t, err, word)
+		require.Equal(t, map[viewName]struct{}{{"src", "t"}: {}}, analysis.references, word)
+		var buf bytes.Buffer
+		require.NoError(t, showDumpView(sinkOver(&buf), view, viewSQLMode{lowerCaseTableNames: 1}), word)
+		require.Contains(t, buf.String(), "\n"+create+";", word)
+	}
+	view := dumpView{name: viewName{"src", "v"}, intoSession: true,
+		create: "CREATE VIEW src.v AS SELECT path(src.t.path) AS x, t.nested FROM src.t WHERE error(1) = 0"}
+	var buf bytes.Buffer
+	require.NoError(t, showDumpView(sinkOver(&buf), view, viewSQLMode{lowerCaseTableNames: 1}))
+	require.Contains(t, buf.String(), "\nCREATE VIEW v AS SELECT path(t.path) AS x, t.nested FROM t WHERE error(1) = 0;")
 }

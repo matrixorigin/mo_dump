@@ -81,7 +81,7 @@ func strippedColumnTableShadowed(created *tree.CreateView, database string, lowe
 			}
 			switch node := interfaceOf(value).(type) {
 			case *tree.UnresolvedName:
-				if qualifier, table, ok := columnQualifiers(node); ok && sameDatabaseName(qualifier, database, lowerCaseTableNames) {
+				if qualifier, table, ok := columnQualifiers(node); ok && sameColumnDatabase(qualifier, database, lowerCaseTableNames) {
 					shadowed = slices.ContainsFunc(relations, func(name string) bool { return sameIdentifier(name, table) })
 				}
 				return
@@ -90,6 +90,11 @@ func strippedColumnTableShadowed(created *tree.CreateView, database string, lowe
 				return
 			case *tree.SelectClause:
 				relations = appendNames(relations, fromRelations(reflect.ValueOf(node.From), ctes, database, lowerCaseTableNames))
+			case *tree.UnpivotTableExpr:
+				// The source of UNPIVOT is bound in a context of its own,
+				// where its relations are seen by its join conditions.
+				visit(reflect.ValueOf(node.Source), ctes, appendNames(relations, fromRelations(reflect.ValueOf(node.Source), ctes, database, lowerCaseTableNames)))
+				return
 			}
 			visit(value.Elem(), ctes, relations)
 		case reflect.Struct:
@@ -190,6 +195,11 @@ func fromRelations(value reflect.Value, ctes []string, database string, lowerCas
 				}
 			case *tree.AliasClause:
 				names = append(names, string(node.Alias))
+			case *tree.UnpivotTableExpr:
+				// UNPIVOT keeps its alias outside an AliasClause, and binds
+				// its source in a context of its own: only the alias is seen.
+				names = append(names, string(node.Alias))
+				return
 			}
 			visit(value.Elem())
 		case reflect.Struct:

@@ -42,7 +42,13 @@ func scanViewTokens(ddl string, sqlMode string) ([]viewToken, bool) {
 	defer mysql.PutScanner(scanner)
 	var tokens []viewToken
 	for {
-		id, text := scanner.Scan()
+		// Like the server's lexer, the token after a dot is scanned as a
+		// name, even one spelled like a keyword: t.begin.
+		scan := scanner.Scan
+		if len(tokens) > 0 && tokens[len(tokens)-1].id == '.' {
+			scan = scanner.ScanAfterDot
+		}
+		id, text := scan()
 		if id == 0 {
 			return tokens, true
 		}
@@ -54,30 +60,58 @@ func scanViewTokens(ddl string, sqlMode string) ([]viewToken, bool) {
 	}
 }
 
-// legacyJSONTableDDL rewrites a statement of a server before JSON_TABLE
-// support for the current parser, which reserves json_table and reads it only
-// as JSON_TABLE( ... ). Where the word names a relation or a column it is
-// quoted: the quoted name binds the same object on both. Where it calls a SQL
-// function of that name, no spelling parses today. There a placeholder takes
-// its place, and calls maps each placeholder to the word it stands for.
-func legacyJSONTableDDL(ctx context.Context, ddl, sqlMode string, lowerCaseTableNames int64) (rewritten string, calls map[string]string, ok bool) {
+// legacyFunctionWords are the words that servers since 9dfe5c1be92e, the
+// parser of mo_dump before property graphs, accepted as the name of a SQL
+// function and the current parser reserves where a call is: word( ... )
+// fails, though the word still parses as any other name. JSON_TABLE is
+// reserved everywhere and handled on its own. The list was found by parsing
+// a call, a column, a table, an alias, a CTE and a view named by each word of
+// both keyword tables with both parsers; extend it when the parser moves.
+var legacyFunctionWords = []string{
+	"aggregate", "bf16", "bitmap_construct_agg", "bitmap_or_agg", "combinefunc", "cumpositivestreak", "cumrank",
+	"dema", "ema", "error", "ewmcorr", "ewmcov", "ewmmean", "ewmstd", "ewmvar", "finalfunc", "float16", "hive",
+	"ignored", "initcond", "initfunc", "kama", "max_bad_records", "mfinalfunc", "minitcond", "minvfunc",
+	"mmaxdrawdown", "mrank", "msfunc", "mstype", "nested", "nextfunc", "ordinality", "path",
+	"quantileexactweighted", "sfunc", "sma", "stype", "t3", "tema", "tmrank", "token_filter", "trima",
+	"vecf4", "vecf8", "wilder", "wma",
+}
+
+// legacyKeywordDDL rewrites a statement of an older server for the current
+// parser, which reserves words that it accepted as names: json_table, which
+// the current parser reads only as JSON_TABLE( ... ), and the words of
+// legacyFunctionWords where they are called. Where json_table names a
+// relation or a column it is quoted: the quoted name binds the same object on
+// both. Where a word calls a SQL function, no spelling parses today. There a
+// placeholder takes its place, and calls maps each placeholder to the word it
+// stands for.
+func legacyKeywordDDL(ctx context.Context, ddl, sqlMode string, lowerCaseTableNames int64) (rewritten string, calls map[string]string, ok bool) {
 	tokens, ok := scanViewTokens(ddl, sqlMode)
 	if !ok {
 		return ddl, nil, false
 	}
-	prefix := "modump_json_table_"
+	prefix := "modump_legacy_"
 	for strings.Contains(strings.ToLower(ddl), prefix) {
 		prefix += "_"
+	}
+	reserved := func(i int) bool {
+		token := tokens[i]
+		if token.id == mysql.ID || token.id == mysql.QUOTE_ID || token.id == mysql.STRING {
+			return false
+		}
+		if token.id == mysql.JSON_TABLE {
+			return !jsonTableCall(tokens, i)
+		}
+		return i+1 < len(tokens) && tokens[i+1].id == '(' && slices.Contains(legacyFunctionWords, strings.ToLower(token.text))
 	}
 	rewrite := func(replace func(placeholder, word string) string) (string, bool) {
 		var out strings.Builder
 		last, count := 0, 0
 		for i, token := range tokens {
-			if token.id != mysql.JSON_TABLE || jsonTableCall(tokens, i) {
+			if !reserved(i) {
 				continue
 			}
 			word := ddl[token.start:token.end]
-			if !strings.EqualFold(word, "json_table") {
+			if !strings.EqualFold(word, token.text) {
 				return ddl, false
 			}
 			out.WriteString(ddl[last:token.start])
@@ -143,7 +177,7 @@ func calledFunctions(value reflect.Value, names map[string]bool) {
 }
 
 // restoredDDL returns a statement as the dump writes it: the placeholders of
-// legacyJSONTableDDL become the persisted function name again.
+// legacyKeywordDDL become the persisted function name again.
 func (analysis viewAnalysis) restoredDDL(ddl string) string {
 	for placeholder, word := range analysis.legacyCalls {
 		ddl = strings.ReplaceAll(ddl, placeholder, word)
@@ -192,14 +226,29 @@ func withoutDatabase(ddl, sqlMode, database string, lowerCaseTableNames int64) (
 	}
 	var out strings.Builder
 	last, removed := 0, 0
+	dropped := make(map[int]bool)
 	for i, token := range tokens {
-		if token.id == mysql.STRING || i+2 >= len(tokens) || tokens[i+1].id != '.' || (i > 0 && tokens[i-1].id == '.') ||
-			!sameDatabaseName(token.text, database, lowerCaseTableNames) {
+		if token.id == mysql.STRING || i+2 >= len(tokens) || tokens[i+1].id != '.' || (i > 0 && tokens[i-1].id == '.') {
+			continue
+		}
+		// db.table.column qualifies a column, whose database the server
+		// compares otherwise than a relation's.
+		same := sameDatabaseName
+		if i+3 < len(tokens) && tokens[i+3].id == '.' {
+			same = sameColumnDatabase
+		}
+		if !same(token.text, database, lowerCaseTableNames) {
 			continue
 		}
 		out.WriteString(ddl[last:token.start])
 		last = tokens[i+1].end
-		if name := tokens[i+2]; name.id != mysql.ID && name.id != mysql.QUOTE_ID {
+		dropped[i], dropped[i+1] = true, true
+		// A quoted qualifier may sit between two words, as in not`src`.t:
+		// keep them apart.
+		if token.start > 0 && last < len(ddl) && identifierByte(ddl[token.start-1]) && identifierByte(ddl[last]) {
+			out.WriteByte(' ')
+		}
+		if name := tokens[i+2]; !scannedAsName(ddl[name.start:name.end], sqlMode) {
 			out.WriteString(ddl[last:name.start])
 			out.WriteString(quoteIdentifier(ddl[name.start:name.end]))
 			last = name.end
@@ -207,7 +256,91 @@ func withoutDatabase(ddl, sqlMode, database string, lowerCaseTableNames int64) (
 		removed++
 	}
 	out.WriteString(ddl[last:])
-	return out.String(), removed, true
+	// The text around a removed qualifier meets anew: 1--src. t would
+	// become the comment -- t. The result must scan to the same tokens,
+	// less the qualifiers, with a name possibly quoted.
+	// The server stores the statement with its ordinary block comments
+	// replaced by spaces, which can join text again: 1--/* x */t.
+	result := out.String()
+	after, ok := scanViewTokens(result, sqlMode)
+	stored, storedOK := scanViewTokens(withoutBlockComments(result, sqlMode), sqlMode)
+	if !ok || !storedOK {
+		return ddl, 0, false
+	}
+	expected := make([]viewToken, 0, len(tokens))
+	for i, token := range tokens {
+		if !dropped[i] {
+			expected = append(expected, token)
+		}
+	}
+	name := func(id int) int {
+		if id == mysql.QUOTE_ID {
+			return mysql.ID
+		}
+		return id
+	}
+	same := func(a, b viewToken) bool { return name(a.id) == name(b.id) && a.text == b.text }
+	if !slices.EqualFunc(expected, after, same) || !slices.EqualFunc(expected, stored, same) {
+		return ddl, 0, false
+	}
+	return result, removed, true
+}
+
+// withoutBlockComments returns sql as the server stores a view (cleanHint in
+// MatrixOne's pkg/sql/plan/build_util.go): each ordinary block comment, but
+// not an executable one or one inside it, is removed, and a space keeps the
+// text on both sides apart.
+func withoutBlockComments(sql, sqlMode string) string {
+	if !strings.Contains(sql, "/*") {
+		return sql
+	}
+	scanner := mysql.NewScannerWithSQLMode(dialect.MYSQL, sql, mysql.ParseSQLModeFlags(sqlMode))
+	defer mysql.PutScanner(scanner)
+	var cleaned strings.Builder
+	var copied, previous int
+	for scanner.Pos < len(sql) {
+		scan := scanner.ScanWithComments
+		if previous == '.' {
+			scan = scanner.ScanWithCommentsAfterDot
+		}
+		token, comment := scan()
+		if token == mysql.LEX_ERROR {
+			return sql
+		}
+		if token != mysql.COMMENT {
+			previous = token
+			continue
+		}
+		if scanner.CommentFlag || !strings.HasPrefix(comment, "/*") || strings.HasPrefix(comment, "/*!") {
+			continue
+		}
+		end := scanner.Pos
+		start := end - len(comment)
+		cleaned.WriteString(sql[copied:start])
+		if start > 0 && end < len(sql) && sql[start-1] > ' ' && sql[end] > ' ' {
+			cleaned.WriteByte(' ')
+		}
+		copied = end
+	}
+	if copied == 0 {
+		return sql
+	}
+	cleaned.WriteString(sql[copied:])
+	return cleaned.String()
+}
+
+// identifierByte reports whether b may continue an unquoted name.
+func identifierByte(b byte) bool {
+	return b == '_' || b == '$' || b >= 0x80 || '0' <= b && b <= '9' || 'a' <= b && b <= 'z' || 'A' <= b && b <= 'Z'
+}
+
+// scannedAsName reports whether text, which followed a dot, is still a name
+// without the dot: a keyword such as json_table is not.
+func scannedAsName(text, sqlMode string) bool {
+	scanner := mysql.NewScannerWithSQLMode(dialect.MYSQL, text, mysql.ParseSQLModeFlags(sqlMode))
+	defer mysql.PutScanner(scanner)
+	id, _ := scanner.Scan()
+	return (id == mysql.ID || id == mysql.QUOTE_ID) && scanner.Pos == len(text)
 }
 
 // columnQualifiers returns the database and the table of a column given as
@@ -243,7 +376,7 @@ func databaseQualifiers(value reflect.Value, database string, lowerCaseTableName
 					return 1 + databaseQualifiers(reflect.ValueOf(node.AtTsExpr), database, lowerCaseTableNames)
 				}
 			case *tree.UnresolvedName:
-				if qualifier, _, ok := columnQualifiers(node); ok && sameDatabaseName(qualifier, database, lowerCaseTableNames) {
+				if qualifier, _, ok := columnQualifiers(node); ok && sameColumnDatabase(qualifier, database, lowerCaseTableNames) {
 					return 1
 				}
 				return 0
@@ -528,11 +661,22 @@ func itemNamesChange(items tree.SelectExprs, from int, database string, lowerCas
 	return false
 }
 
-// sameDatabaseName compares a persisted default database with the catalog
-// name under the view's lower_case_table_names, which may fold its spelling.
+// sameDatabaseName reports whether two spellings name one catalog database
+// under the view's lower_case_table_names: a relation's qualifier, a default
+// database or the view's own database. Only 1 folds them; with 2 the server
+// looks the database up as written, so Src and src, which a change from 0
+// may leave side by side, are two databases.
 func sameDatabaseName(a, b string, lowerCaseTableNames int64) bool {
 	// The server's own folding: its catalog compares the folded names
 	// exactly, so names that only Unicode case folding equates, such as ς
 	// and σ, stay distinct.
-	return a == b || (lowerCaseTableNames != 0 && tree.NewCStr(a, lowerCaseTableNames).Compare() == tree.NewCStr(b, lowerCaseTableNames).Compare())
+	return a == b || (lowerCaseTableNames == 1 && tree.NewCStr(a, 1).Compare() == tree.NewCStr(b, 1).Compare())
+}
+
+// sameColumnDatabase reports whether the database qualifier of a column,
+// db.table.column, may name database. The server folds a column's qualifier
+// under every lower_case_table_names but 0 and matches it with the folded or
+// the stored database of each relation, so with 2 SRC.t.id reads src.t too.
+func sameColumnDatabase(qualifier, database string, lowerCaseTableNames int64) bool {
+	return qualifier == database || (lowerCaseTableNames != 0 && tree.NewCStr(qualifier, 1).Compare() == tree.NewCStr(database, 1).Compare())
 }
