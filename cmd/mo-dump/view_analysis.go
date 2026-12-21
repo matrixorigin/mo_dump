@@ -30,6 +30,9 @@ type viewAnalysis struct {
 	advisory            map[viewName]struct{}
 	usesDefaultDatabase bool
 	create              string
+	// How a server with the old CTE scope rules would bind a view saved by
+	// the current ones differently; empty when it binds the view the same.
+	oldRulesChange string
 }
 
 func analyzeView(ctx context.Context, database, ddl string, mode viewSQLMode) (viewAnalysis, error) {
@@ -73,11 +76,21 @@ func analyzeView(ctx context.Context, database, ddl string, mode viewSQLMode) (v
 	default:
 		return viewAnalysis{}, fmt.Errorf("expected CREATE VIEW or ALTER VIEW")
 	}
-	collector := viewReferenceCollector{defaultDatabase: database, refs: make(map[viewName]struct{})}
+	collector := viewReferenceCollector{defaultDatabase: database, refs: make(map[viewName]struct{}), current: mode.cteScope == cteScopeCurrent}
+	collector.bound = &viewBindings{ctes: make(map[*tree.TableName]*tree.CTE)}
 	if err := collector.walk(reflect.ValueOf(query), nil); err != nil {
 		return viewAnalysis{}, err
 	}
-	analysis := viewAnalysis{references: collector.refs, usesDefaultDatabase: collector.usesDefaultDatabase, create: ddl}
+	var oldRules string
+	if mode.cteScope == cteScopeUnmarked {
+		if err := checkCTEReplay(database, query, &collector); err != nil {
+			return viewAnalysis{}, err
+		}
+	} else {
+		oldRules = oldRulesChange(database, query, &collector)
+	}
+	collector.bound = nil
+	analysis := viewAnalysis{references: collector.refs, usesDefaultDatabase: collector.usesDefaultDatabase, create: ddl, oldRulesChange: oldRules}
 	// Required expansion finishes first. Optional prerequisites can improve
 	// portability to older eager binders, but never invalidate a lazy view.
 	collector.refs = make(map[viewName]struct{})
