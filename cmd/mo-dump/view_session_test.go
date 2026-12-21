@@ -95,6 +95,10 @@ func TestShowDumpViewIntoSession(t *testing.T) {
 			defaultDatabase: "src", wantErr: "view src.v: cannot remove database src from its names"},
 		{name: "qualifier_between_slashes", create: "CREATE VIEW src.v AS SELECT t.id FROM src.t WHERE 2/src./* x */t.flag\n= 2",
 			defaultDatabase: "src", wantErr: "view src.v: cannot remove database src from its names"},
+		// Or let the server's removal of a block comment do so; here the
+		// executable comment hides the block comment until src is gone.
+		{name: "qualifier_before_stored_comment", create: "CREATE VIEW src.v AS SELECT t.id FROM src.t WHERE 1--src/*!50000 ./* x */t.flag\n= src */.t.id",
+			defaultDatabase: "src", wantErr: "view src.v: cannot remove database src from its names"},
 		{name: "mode2_column_other_database_table", create: "CREATE VIEW src.v AS SELECT src.t.id FROM Src.t", defaultDatabase: "src", lower: 2,
 			wantErr: "view src.v: without database src, its names would bind other objects"},
 		// After a dot the server scans a name, even one spelled like a

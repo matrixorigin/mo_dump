@@ -259,9 +259,12 @@ func withoutDatabase(ddl, sqlMode, database string, lowerCaseTableNames int64) (
 	// The text around a removed qualifier meets anew: 1--src. t would
 	// become the comment -- t. The result must scan to the same tokens,
 	// less the qualifiers, with a name possibly quoted.
+	// The server stores the statement with its ordinary block comments
+	// replaced by spaces, which can join text again: 1--/* x */t.
 	result := out.String()
 	after, ok := scanViewTokens(result, sqlMode)
-	if !ok {
+	stored, storedOK := scanViewTokens(withoutBlockComments(result, sqlMode), sqlMode)
+	if !ok || !storedOK {
 		return ddl, 0, false
 	}
 	expected := make([]viewToken, 0, len(tokens))
@@ -276,10 +279,54 @@ func withoutDatabase(ddl, sqlMode, database string, lowerCaseTableNames int64) (
 		}
 		return id
 	}
-	if !slices.EqualFunc(expected, after, func(a, b viewToken) bool { return name(a.id) == name(b.id) && a.text == b.text }) {
+	same := func(a, b viewToken) bool { return name(a.id) == name(b.id) && a.text == b.text }
+	if !slices.EqualFunc(expected, after, same) || !slices.EqualFunc(expected, stored, same) {
 		return ddl, 0, false
 	}
 	return result, removed, true
+}
+
+// withoutBlockComments returns sql as the server stores a view (cleanHint in
+// MatrixOne's pkg/sql/plan/build_util.go): each ordinary block comment, but
+// not an executable one or one inside it, is removed, and a space keeps the
+// text on both sides apart.
+func withoutBlockComments(sql, sqlMode string) string {
+	if !strings.Contains(sql, "/*") {
+		return sql
+	}
+	scanner := mysql.NewScannerWithSQLMode(dialect.MYSQL, sql, mysql.ParseSQLModeFlags(sqlMode))
+	defer mysql.PutScanner(scanner)
+	var cleaned strings.Builder
+	var copied, previous int
+	for scanner.Pos < len(sql) {
+		scan := scanner.ScanWithComments
+		if previous == '.' {
+			scan = scanner.ScanWithCommentsAfterDot
+		}
+		token, comment := scan()
+		if token == mysql.LEX_ERROR {
+			return sql
+		}
+		if token != mysql.COMMENT {
+			previous = token
+			continue
+		}
+		if scanner.CommentFlag || !strings.HasPrefix(comment, "/*") || strings.HasPrefix(comment, "/*!") {
+			continue
+		}
+		end := scanner.Pos
+		start := end - len(comment)
+		cleaned.WriteString(sql[copied:start])
+		if start > 0 && end < len(sql) && sql[start-1] > ' ' && sql[end] > ' ' {
+			cleaned.WriteByte(' ')
+		}
+		copied = end
+	}
+	if copied == 0 {
+		return sql
+	}
+	cleaned.WriteString(sql[copied:])
+	return cleaned.String()
 }
 
 // identifierByte reports whether b may continue an unquoted name.
