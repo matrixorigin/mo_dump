@@ -90,6 +90,11 @@ func TestShowDumpViewIntoSession(t *testing.T) {
 			defaultDatabase: "src", want: "CREATE VIEW v AS SELECT t.id FROM t CROSS JOIN t AS nott WHERE not t.flag"},
 		{name: "mode2_qualifier_between_words", create: "CREATE VIEW src.v AS SELECT t.id FROM src.t CROSS JOIN src.t AS nott WHERE not`SRC`.t.flag",
 			defaultDatabase: "src", lower: 2, want: "CREATE VIEW v AS SELECT t.id FROM t CROSS JOIN t AS nott WHERE not t.flag"},
+		// Nor turn the operators around it into a comment.
+		{name: "qualifier_between_minus_signs", create: "CREATE VIEW src.v AS SELECT t.id FROM src.t WHERE 1--src. t.flag\n= 2",
+			defaultDatabase: "src", wantErr: "view src.v: cannot remove database src from its names"},
+		{name: "qualifier_between_slashes", create: "CREATE VIEW src.v AS SELECT t.id FROM src.t WHERE 2/src./* x */t.flag\n= 2",
+			defaultDatabase: "src", wantErr: "view src.v: cannot remove database src from its names"},
 		{name: "mode2_column_other_database_table", create: "CREATE VIEW src.v AS SELECT src.t.id FROM Src.t", defaultDatabase: "src", lower: 2,
 			wantErr: "view src.v: without database src, its names would bind other objects"},
 		// After a dot the server scans a name, even one spelled like a

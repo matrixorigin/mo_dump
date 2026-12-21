@@ -226,6 +226,7 @@ func withoutDatabase(ddl, sqlMode, database string, lowerCaseTableNames int64) (
 	}
 	var out strings.Builder
 	last, removed := 0, 0
+	dropped := make(map[int]bool)
 	for i, token := range tokens {
 		if token.id == mysql.STRING || i+2 >= len(tokens) || tokens[i+1].id != '.' || (i > 0 && tokens[i-1].id == '.') {
 			continue
@@ -241,6 +242,7 @@ func withoutDatabase(ddl, sqlMode, database string, lowerCaseTableNames int64) (
 		}
 		out.WriteString(ddl[last:token.start])
 		last = tokens[i+1].end
+		dropped[i], dropped[i+1] = true, true
 		// A quoted qualifier may sit between two words, as in not`src`.t:
 		// keep them apart.
 		if token.start > 0 && last < len(ddl) && identifierByte(ddl[token.start-1]) && identifierByte(ddl[last]) {
@@ -254,7 +256,30 @@ func withoutDatabase(ddl, sqlMode, database string, lowerCaseTableNames int64) (
 		removed++
 	}
 	out.WriteString(ddl[last:])
-	return out.String(), removed, true
+	// The text around a removed qualifier meets anew: 1--src. t would
+	// become the comment -- t. The result must scan to the same tokens,
+	// less the qualifiers, with a name possibly quoted.
+	result := out.String()
+	after, ok := scanViewTokens(result, sqlMode)
+	if !ok {
+		return ddl, 0, false
+	}
+	expected := make([]viewToken, 0, len(tokens))
+	for i, token := range tokens {
+		if !dropped[i] {
+			expected = append(expected, token)
+		}
+	}
+	name := func(id int) int {
+		if id == mysql.QUOTE_ID {
+			return mysql.ID
+		}
+		return id
+	}
+	if !slices.EqualFunc(expected, after, func(a, b viewToken) bool { return name(a.id) == name(b.id) && a.text == b.text }) {
+		return ddl, 0, false
+	}
+	return result, removed, true
 }
 
 // identifierByte reports whether b may continue an unquoted name.
