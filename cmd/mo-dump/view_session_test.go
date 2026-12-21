@@ -72,6 +72,18 @@ func TestShowDumpViewIntoSession(t *testing.T) {
 			want: "CREATE VIEW v AS SELECT id FROM `σ`.t"},
 		{name: "self_qualified_case_sensitive", create: "CREATE VIEW src.v AS SELECT id FROM SRC.person", defaultDatabase: "src",
 			want: "CREATE VIEW v AS SELECT id FROM SRC.person"},
+		// With 2 the server looks relations up by the database spelling as
+		// written: Src and src are two databases, as after a change from 0.
+		{name: "mode2_other_spelling_is_other_database", create: "CREATE VIEW src.v AS SELECT id FROM Src.t", defaultDatabase: "src", lower: 2,
+			want: "CREATE VIEW v AS SELECT id FROM Src.t"},
+		{name: "mode2_own_spelling", create: "CREATE VIEW src.v AS SELECT id FROM src.t JOIN Src.t AS o USING (id)", defaultDatabase: "src", lower: 2,
+			want: "CREATE VIEW v AS SELECT id FROM t JOIN Src.t AS o USING (id)"},
+		{name: "mode2_default_other_spelling", create: "CREATE VIEW Src.v AS SELECT id FROM t", database: "Src", defaultDatabase: "src", lower: 2,
+			wantErr: "view Src.v resolves unqualified names in database src"},
+		// But it folds the database of a column: SRC.t.id reads src.t, which
+		// moves to the session's database, where SRC.t.id cannot follow.
+		{name: "mode2_column_other_spelling", create: "CREATE VIEW src.v AS SELECT SRC.t.id FROM src.t", defaultDatabase: "src", lower: 2,
+			wantErr: "view src.v: cannot remove database src from its names"},
 		// An alias spelled like the database qualifies a column; removing it
 		// could bind the column elsewhere.
 		{name: "alias_named_like_database", create: "CREATE VIEW src.v AS SELECT src.id FROM src.person src", defaultDatabase: "src",

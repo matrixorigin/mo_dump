@@ -243,7 +243,9 @@ func databaseQualifiers(value reflect.Value, database string, lowerCaseTableName
 					return 1 + databaseQualifiers(reflect.ValueOf(node.AtTsExpr), database, lowerCaseTableNames)
 				}
 			case *tree.UnresolvedName:
-				if qualifier, _, ok := columnQualifiers(node); ok && sameDatabaseName(qualifier, database, lowerCaseTableNames) {
+				// A column whose qualifier the token pass leaves, as SRC.t.id
+				// with 2, is counted too: the counts then differ.
+				if qualifier, _, ok := columnQualifiers(node); ok && sameColumnDatabase(qualifier, database, lowerCaseTableNames) {
 					return 1
 				}
 				return 0
@@ -516,11 +518,22 @@ func itemNamesChange(items tree.SelectExprs, from int, database string, lowerCas
 	return false
 }
 
-// sameDatabaseName compares a persisted default database with the catalog
-// name under the view's lower_case_table_names, which may fold its spelling.
+// sameDatabaseName reports whether two spellings name one catalog database
+// under the view's lower_case_table_names: a relation's qualifier, a default
+// database or the view's own database. Only 1 folds them; with 2 the server
+// looks the database up as written, so Src and src, which a change from 0
+// may leave side by side, are two databases.
 func sameDatabaseName(a, b string, lowerCaseTableNames int64) bool {
 	// The server's own folding: its catalog compares the folded names
 	// exactly, so names that only Unicode case folding equates, such as ς
 	// and σ, stay distinct.
-	return a == b || (lowerCaseTableNames != 0 && tree.NewCStr(a, lowerCaseTableNames).Compare() == tree.NewCStr(b, lowerCaseTableNames).Compare())
+	return a == b || (lowerCaseTableNames == 1 && tree.NewCStr(a, 1).Compare() == tree.NewCStr(b, 1).Compare())
+}
+
+// sameColumnDatabase reports whether the database qualifier of a column,
+// db.table.column, may name database. The server folds a column's qualifier
+// under every lower_case_table_names but 0 and matches it with the folded or
+// the stored database of each relation, so with 2 SRC.t.id reads src.t too.
+func sameColumnDatabase(qualifier, database string, lowerCaseTableNames int64) bool {
+	return qualifier == database || (lowerCaseTableNames != 0 && tree.NewCStr(qualifier, 1).Compare() == tree.NewCStr(database, 1).Compare())
 }
