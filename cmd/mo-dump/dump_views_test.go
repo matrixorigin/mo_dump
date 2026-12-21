@@ -43,6 +43,8 @@ func TestDumpCrossDatabaseViews(t *testing.T) {
 			dbs := tt.dbs
 			for _, name := range dbs {
 				mock.ExpectQuery("select datname, dat_type from mo_catalog.mo_database where datname = ?" + dbScopePredicate).WithArgs(name).WillReturnRows(sqlmock.NewRows([]string{"datname", "dat_type"}).AddRow(name, ""))
+			}
+			for _, name := range dbs {
 				mock.ExpectQuery("show create database `" + name + "`").WillReturnRows(sqlmock.NewRows([]string{"Database", "Create Database"}).AddRow(name, "CREATE DATABASE `"+name+"`"))
 				rows := sqlmock.NewRows([]string{"relname", "relkind"})
 				if name == "view_db" {
@@ -53,14 +55,13 @@ func TestDumpCrossDatabaseViews(t *testing.T) {
 				mock.ExpectQuery("select relname,relkind from mo_catalog.mo_tables where reldatabase = ?"+tablesScopePredicate+hiddenHelpersFor(false)).WithArgs(name, name).WillReturnRows(rows)
 				if name == "view_db" {
 					mock.ExpectQuery("select relname,viewdef from mo_catalog.mo_tables where reldatabase = ? and relkind = 'v' and account_id = current_account_id() and relname in (?)").WithArgs("view_db", "v").WillReturnRows(sqlmock.NewRows([]string{"relname", "viewdef"}).AddRow("v", viewDefinitionJSON(t, "view_db", "CREATE VIEW v AS SELECT id, v FROM data_db.t WHERE v > 1", "")))
-				} else {
-					mock.ExpectQuery("show create table `data_db`.`t`").WillReturnRows(sqlmock.NewRows([]string{"Table", "Create Table"}).AddRow("t", "CREATE TABLE t (id INT PRIMARY KEY, v DECIMAL(10,2))"))
-					if !tt.noData {
-						mock.ExpectQuery("select * from `data_db`.`t`").WillReturnRows(sqlmock.NewRowsWithColumnDefinition(sqlmock.NewColumn("id").OfType("INT", 0), sqlmock.NewColumn("v").OfType("DECIMAL", "")).AddRow(1, "1.25").AddRow(2, "2.50")).RowsWillBeClosed()
-					}
 				}
 			}
 			mock.ExpectQuery("select @@lower_case_table_names").WillReturnRows(sqlmock.NewRows([]string{"lower_case_table_names"}).AddRow(1))
+			mock.ExpectQuery("show create table `data_db`.`t`").WillReturnRows(sqlmock.NewRows([]string{"Table", "Create Table"}).AddRow("t", "CREATE TABLE t (id INT PRIMARY KEY, v DECIMAL(10,2))"))
+			if !tt.noData {
+				mock.ExpectQuery("select * from `data_db`.`t`").WillReturnRows(sqlmock.NewRowsWithColumnDefinition(sqlmock.NewColumn("id").OfType("INT", 0), sqlmock.NewColumn("v").OfType("DECIMAL", "")).AddRow(1, "1.25").AddRow(2, "2.50")).RowsWillBeClosed()
+			}
 			opt := Options{dbs: dbs, emptyTables: true, noData: tt.noData, netBufferLength: defaultNetBufferLength}
 			require.NoError(t, runDumpDataOverStdout(t, &opt, context.Background()))
 			require.NoError(t, mock.ExpectationsWereMet())
@@ -126,12 +127,12 @@ func TestDumpViewsFailure(t *testing.T) {
 				{"database_ddl", "show create database `db`", sqlmock.NewRows([]string{"Database", "Create Database"}).AddRow("db", "CREATE DATABASE db")},
 				{"tables", "select relname,relkind from mo_catalog.mo_tables where reldatabase = ?" + tablesScopePredicate + hiddenHelpersFor(false), sqlmock.NewRows([]string{"relname", "relkind"}).AddRow("v", catalog.SystemViewRel).AddRow("t", catalog.SystemOrdinaryRel)},
 				{"view_ddl", "select relname,viewdef from mo_catalog.mo_tables where reldatabase = ? and relkind = 'v' and account_id = current_account_id() and relname in (?)", sqlmock.NewRows([]string{"relname", "viewdef"}).AddRow("v", viewDefinitionJSON(t, "db", create, ""))},
-				{"table_ddl", "show create table `db`.`t`", sqlmock.NewRows([]string{"Table", "Create Table"}).AddRow("t", "CREATE TABLE t (x INT)")},
+				{"case_setting", "select @@lower_case_table_names", sqlmock.NewRows([]string{"lower_case_table_names"}).AddRow(1)},
 			}
-			if failure == "data" {
-				steps = append(steps, queryStep{"data", "select * from `db`.`t`", nil})
-			} else {
-				steps = append(steps, queryStep{"case_setting", "select @@lower_case_table_names", sqlmock.NewRows([]string{"lower_case_table_names"}).AddRow(1)})
+			if failure == "table_ddl" || failure == "data" {
+				steps = append(steps,
+					queryStep{"table_ddl", "show create table `db`.`t`", sqlmock.NewRows([]string{"Table", "Create Table"}).AddRow("t", "CREATE TABLE t (x INT)")},
+					queryStep{"data", "select * from `db`.`t`", nil})
 			}
 			for _, step := range steps {
 				expect := mock.ExpectQuery(step.query)
@@ -165,6 +166,9 @@ func TestDumpViewsFailure(t *testing.T) {
 			require.NoError(t, readErr)
 			require.NotContains(t, string(content), "CREATE VIEW")
 			require.NotContains(t, string(content), "SET foreign_key_checks = 1;")
+			if failure != "table_ddl" && failure != "data" {
+				require.Empty(t, string(content), "the selection and its views are read before the script begins")
+			}
 		})
 	}
 }

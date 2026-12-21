@@ -96,6 +96,8 @@ func TestViewEmptyDefaultLookupBoundary(t *testing.T) {
 		{"CTE only", "WITH c AS (SELECT 7 AS x) SELECT x FROM c", false},
 		{"qualified", "SELECT x FROM source.target", false},
 		{"unused CTE", "WITH c AS (SELECT x FROM target) SELECT 7 AS x", false},
+		// The old rules discard the wrapper; the current ones read target in
+		// it, so recreating this unmarked view would change it.
 		{"discarded CTE wrapper", "WITH c AS ((SELECT 7 AS x) ORDER BY (SELECT x FROM target)) SELECT x FROM c", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -104,7 +106,10 @@ func TestViewEmptyDefaultLookupBoundary(t *testing.T) {
 			err := showDumpView(sinkOver(os.Stdout), view, viewSQLMode{lowerCaseTableNames: 1})
 			text, readErr := os.ReadFile(output.Name())
 			require.NoError(t, readErr)
-			if tc.needsLookup {
+			if tc.name == "discarded CTE wrapper" {
+				require.ErrorContains(t, err, "recreating it at restore would change its results (the old rules drop the clauses around the parenthesized body of CTE c)")
+				require.Empty(t, text)
+			} else if tc.needsLookup {
 				require.ErrorContains(t, err, "analyze view owned.v: empty default database")
 				require.Empty(t, text)
 			} else {
@@ -131,4 +136,21 @@ func TestViewCTECaseMatchesServer(t *testing.T) {
 			}
 		}
 	}
+}
+
+// A sequence call reads the sequence in the view's saved default database,
+// so a whole-database dump selects it before the view like a table read.
+func TestViewSequenceUsesDefaultDatabase(t *testing.T) {
+	for _, call := range []string{"nextval('s')", "CURRVAL('s')", "setval('s', 1)", "setval('s', 1, false)"} {
+		view := dumpView{name: viewName{"owned", "v"}, create: "CREATE VIEW owned.v AS SELECT " + call + " AS n",
+			definition: &viewDefinition{DefaultDatabase: "source"}}
+		analysis, err := analyzeDumpView(context.Background(), view, viewSQLMode{lowerCaseTableNames: 1})
+		require.NoError(t, err)
+		require.True(t, analysis.usesDefaultDatabase, call)
+	}
+	view := dumpView{name: viewName{"owned", "v"}, create: "CREATE VIEW owned.v AS SELECT lastval_like('s') AS n",
+		definition: &viewDefinition{DefaultDatabase: "source"}}
+	analysis, err := analyzeDumpView(context.Background(), view, viewSQLMode{lowerCaseTableNames: 1})
+	require.NoError(t, err)
+	require.False(t, analysis.usesDefaultDatabase)
 }
