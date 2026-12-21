@@ -132,3 +132,20 @@ func TestViewCTECaseMatchesServer(t *testing.T) {
 		}
 	}
 }
+
+// A sequence call reads the sequence in the view's saved default database,
+// so a whole-database dump selects it before the view like a table read.
+func TestViewSequenceUsesDefaultDatabase(t *testing.T) {
+	for _, call := range []string{"nextval('s')", "CURRVAL('s')", "setval('s', 1)", "setval('s', 1, false)"} {
+		view := dumpView{name: viewName{"owned", "v"}, create: "CREATE VIEW owned.v AS SELECT " + call + " AS n",
+			definition: &viewDefinition{DefaultDatabase: "source"}}
+		analysis, err := analyzeDumpView(context.Background(), view, viewSQLMode{lowerCaseTableNames: 1})
+		require.NoError(t, err)
+		require.True(t, analysis.usesDefaultDatabase, call)
+	}
+	view := dumpView{name: viewName{"owned", "v"}, create: "CREATE VIEW owned.v AS SELECT lastval_like('s') AS n",
+		definition: &viewDefinition{DefaultDatabase: "source"}}
+	analysis, err := analyzeDumpView(context.Background(), view, viewSQLMode{lowerCaseTableNames: 1})
+	require.NoError(t, err)
+	require.False(t, analysis.usesDefaultDatabase)
+}

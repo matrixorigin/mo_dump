@@ -43,6 +43,8 @@ func TestDumpCrossDatabaseViews(t *testing.T) {
 			dbs := tt.dbs
 			for _, name := range dbs {
 				mock.ExpectQuery("select datname, dat_type from mo_catalog.mo_database where datname = ?" + dbScopePredicate).WithArgs(name).WillReturnRows(sqlmock.NewRows([]string{"datname", "dat_type"}).AddRow(name, ""))
+			}
+			for _, name := range dbs {
 				mock.ExpectQuery("show create database `" + name + "`").WillReturnRows(sqlmock.NewRows([]string{"Database", "Create Database"}).AddRow(name, "CREATE DATABASE `"+name+"`"))
 				rows := sqlmock.NewRows([]string{"relname", "relkind"})
 				if name == "view_db" {

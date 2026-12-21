@@ -24,6 +24,10 @@ const (
 	SystemSequenceRel        = "S"
 	SystemDBTypeSubscription = "subscription"
 
+	// SystemGraphRel is a SQL/PGQ property graph: a relation with no columns
+	// and no data, whose declaration names tables of its own database.
+	SystemGraphRel = "g"
+
 	// MO_CATALOG is the durable name of the system catalog database.
 	MO_CATALOG = "mo_catalog"
 	// MOAutoIncrTable is the auto-increment helper table of mo_catalog.
