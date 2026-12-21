@@ -69,7 +69,9 @@ func mergeViewCTEs(scope *viewCTEScope, declared []*viewCTE) map[string]*viewCTE
 	}
 	for _, binding := range declared {
 		if outer := scope.bindings[binding.name]; outer != nil && outer.with != binding.with {
-			binding.shadowed = outer
+			// bindSelect gives each parenthesized query a frame of its own;
+			// bindRecursiveCte declares every WITH of the body in one.
+			binding.shadowed, binding.overwrote = outer, !scope.oneFrame
 		} else {
 			for parent := scope.parent; parent != nil; parent = parent.parent {
 				if outer := parent.bindings[binding.name]; outer != nil && outer.with != binding.with {
@@ -115,16 +117,13 @@ func (s *viewCTEScope) find(name string) *viewCTE {
 		}
 		return nil
 	}
-	if binding := s.bindings[name]; binding != nil {
-		if binding.recursive || !s.inBinding(binding) {
-			if s.owners.pending(name, binding) {
-				return s.displaced(name, binding)
-			}
-			return binding
+	// A nonrecursive CTE is not in scope in its own body: the lookup goes on
+	// outward, and a mask on the way ends it at the catalog.
+	if binding := s.bindings[name]; binding != nil && (binding.recursive || !s.inBinding(binding)) {
+		if s.owners.pending(name, binding) {
+			return s.displaced(name, binding)
 		}
-		if outer := s.displaced(name, binding); outer != nil {
-			return outer
-		}
+		return binding
 	}
 	for parent := s.parent; parent != nil; parent = parent.parent {
 		if parent.active.masked(name) {
@@ -140,14 +139,26 @@ func (s *viewCTEScope) find(name string) *viewCTE {
 				}
 				return binding
 			}
-			// A nonrecursive CTE is not in scope in its own body: the name
-			// reads the definition it displaced. A parenthesized WITH
-			// declares into the enclosing block's frame, so that definition
-			// is in no frame above; the server saves it before the inner
-			// WITH is declared.
-			if outer := s.displaced(name, binding); outer != nil {
+			if outer := s.overwritten(name, binding); outer != nil {
 				return outer
 			}
+		}
+	}
+	return nil
+}
+
+// overwritten returns the definition that a CTE being bound replaced in its
+// declaration frame, if it is in scope. A chain of parenthesized queries
+// declares every WITH into one frame here, while the server gives each its
+// own: the walk outward reaches the replaced definition right after the
+// declaration frame, once its mask has been checked. A definition displaced
+// in an outer frame is not taken: the walk itself reaches it, unless a mask
+// ends the walk first.
+func (s *viewCTEScope) overwritten(name string, binding *viewCTE) *viewCTE {
+	for binding.overwrote {
+		binding = binding.shadowed
+		if s.visible(name, binding) {
+			return binding
 		}
 	}
 	return nil
@@ -256,12 +267,25 @@ func (c *viewReferenceCollector) noteLayerClauses(layers []*tree.Select) {
 // as the old rules do (ownLimitCompose in ordinaryPaginationWrap). They put a
 // page between the two when another WITH comes in between, and when the sort
 // stands outside an empty layer around the first WITH that is not on the
-// innermost query. A sort with a subquery also keeps its own page when the
-// subquery names one of the query's CTEs; every such sort is taken to do so.
+// innermost query, and when the innermost query carries a clause the
+// composition would drop (adoptAuthoredPageClauses): a rank option, a window,
+// a lock or an export. The same clause on a wrapper, up to the second WITH,
+// keeps the whole chain on the ordinary binder, which sorts and then limits
+// (bindSelect, ordinaryPaginationWrap). A sort with a subquery also keeps its
+// own page when the subquery names one of the query's CTEs; every such sort is
+// taken to do so.
 func sortJoinsLimit(layers []*tree.Select, orderAt, limitAt int) bool {
 	last := len(layers) - 1
 	first := slices.IndexFunc(layers, func(layer *tree.Select) bool { return layer.With != nil })
-	if limitAt != last || (orderAt < first-1 && first != last) {
+	for i, layer := range layers[:last] {
+		if keepsOwnClauses(layer) {
+			return true
+		}
+		if i > first && layer.With != nil {
+			break
+		}
+	}
+	if limitAt != last || (orderAt < first-1 && first != last) || keepsOwnClauses(layers[last]) {
 		return false
 	}
 	for i := first + 1; i < last; i++ {
@@ -270,6 +294,13 @@ func sortJoinsLimit(layers []*tree.Select, orderAt, limitAt int) bool {
 		}
 	}
 	return !holdsSubquery(reflect.ValueOf(layers[orderAt].OrderBy))
+}
+
+// keepsOwnClauses reports whether a query has a clause that the current rules
+// never move into or out of a page.
+func keepsOwnClauses(layer *tree.Select) bool {
+	return layer.RankOption != nil || layer.TimeWindow != nil || layer.SelectLockInfo != nil ||
+		layer.Ep != nil || layer.IntoVars != nil || layer.DeprecatedInto || layer.IsPerform
 }
 
 // holdsSubquery reports whether a parsed node has a subquery in it.

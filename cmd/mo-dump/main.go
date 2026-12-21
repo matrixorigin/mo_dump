@@ -28,6 +28,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -312,31 +313,35 @@ func (opt *Options) readSelection(ctx context.Context) (databases []selectedData
 		}
 	}
 	intoSession = !opt.emptyTables && len(databases) == 1
+	// Every database is looked up with the requested names; each lookup
+	// returns its own copy, so a later database cannot rewrite the
+	// selection kept for an earlier one.
+	requested := opt.tables
+	if opt.emptyTables {
+		requested = nil
+	}
 	for i := range databases {
 		selected := &databases[i]
 		subscription := selected.DBType == catalog.SystemDBTypeSubscription
 		if subscription && len(opt.confirmedPermanentTables) > 0 {
 			return nil, nil, false, moerr.NewInvalidInputf(ctx, "-confirm-permanent-table cannot validate subscription database %q", selected.Name)
 		}
-		if opt.emptyTables {
-			opt.tables = nil
-		}
-		if len(opt.tables) == 0 { //dump all tables
+		if len(requested) == 0 { //dump all tables
 			if subscription {
 				selected.create = "CREATE DATABASE IF NOT EXISTS " + quoteIdentifier(selected.Name)
 			} else if selected.create, err = getCreateDB(selected.Name); err != nil {
 				return nil, nil, false, err
 			}
 		}
+		names := slices.Clone(requested)
 		if subscription {
-			opt.tables, err = opt.getSubScriptionTables(ctx, selected.Name, opt.tables)
+			selected.tables, err = opt.getSubScriptionTables(ctx, selected.Name, names)
 		} else {
-			opt.tables, err = getTables(ctx, selected.Name, opt.tables, *opt)
+			selected.tables, err = getTables(ctx, selected.Name, names, *opt)
 		}
 		if err != nil {
 			return nil, nil, false, err
 		}
-		selected.tables = opt.tables
 		for _, table := range selected.tables {
 			if table.Kind != catalog.SystemViewRel {
 				continue
