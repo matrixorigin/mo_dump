@@ -84,6 +84,12 @@ func TestShowDumpViewIntoSession(t *testing.T) {
 		// moves with it, unless a table t of another database could take it.
 		{name: "mode2_column_other_spelling", create: "CREATE VIEW src.v AS SELECT SRC.t.id FROM src.t", defaultDatabase: "src", lower: 2,
 			want: "CREATE VIEW v AS SELECT t.id FROM t"},
+		// Removing a qualifier must not join the words around it: not`src`.t
+		// would become nott.
+		{name: "qualifier_between_words", create: "CREATE VIEW src.v AS SELECT t.id FROM src.t CROSS JOIN src.t AS nott WHERE not`src`.t.flag",
+			defaultDatabase: "src", want: "CREATE VIEW v AS SELECT t.id FROM t CROSS JOIN t AS nott WHERE not t.flag"},
+		{name: "mode2_qualifier_between_words", create: "CREATE VIEW src.v AS SELECT t.id FROM src.t CROSS JOIN src.t AS nott WHERE not`SRC`.t.flag",
+			defaultDatabase: "src", lower: 2, want: "CREATE VIEW v AS SELECT t.id FROM t CROSS JOIN t AS nott WHERE not t.flag"},
 		{name: "mode2_column_other_database_table", create: "CREATE VIEW src.v AS SELECT src.t.id FROM Src.t", defaultDatabase: "src", lower: 2,
 			wantErr: "view src.v: without database src, its names would bind other objects"},
 		// After a dot the server scans a name, even one spelled like a

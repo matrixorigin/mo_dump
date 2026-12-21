@@ -241,6 +241,11 @@ func withoutDatabase(ddl, sqlMode, database string, lowerCaseTableNames int64) (
 		}
 		out.WriteString(ddl[last:token.start])
 		last = tokens[i+1].end
+		// A quoted qualifier may sit between two words, as in not`src`.t:
+		// keep them apart.
+		if token.start > 0 && last < len(ddl) && identifierByte(ddl[token.start-1]) && identifierByte(ddl[last]) {
+			out.WriteByte(' ')
+		}
 		if name := tokens[i+2]; !scannedAsName(ddl[name.start:name.end], sqlMode) {
 			out.WriteString(ddl[last:name.start])
 			out.WriteString(quoteIdentifier(ddl[name.start:name.end]))
@@ -250,6 +255,11 @@ func withoutDatabase(ddl, sqlMode, database string, lowerCaseTableNames int64) (
 	}
 	out.WriteString(ddl[last:])
 	return out.String(), removed, true
+}
+
+// identifierByte reports whether b may continue an unquoted name.
+func identifierByte(b byte) bool {
+	return b == '_' || b == '$' || b >= 0x80 || '0' <= b && b <= '9' || 'a' <= b && b <= 'z' || 'A' <= b && b <= 'Z'
 }
 
 // scannedAsName reports whether text, which followed a dot, is still a name
