@@ -336,6 +336,14 @@ func TestShowDumpViewIntoSession(t *testing.T) {
 			wantErr: "view src.v resolves unqualified names in database other"},
 		{name: "case_sensitive_default", create: "CREATE VIEW src.v AS SELECT id FROM person", defaultDatabase: "SRC",
 			wantErr: "view src.v resolves unqualified names in database SRC"},
+		// The server reads a sequence of a stored view in its saved default
+		// database, whatever the call's argument.
+		{name: "sequence_other_default", create: "CREATE VIEW src.v AS SELECT nextval('s') AS n", defaultDatabase: "other",
+			wantErr: "view src.v resolves unqualified names in database other"},
+		{name: "sequence_spelling_other_default", create: "CREATE VIEW src.v AS SELECT 1 AS n FROM other.t1 WHERE SetVal('s', 5) > 0 OR CURRVAL('s') > 0",
+			defaultDatabase: "other", wantErr: "view src.v resolves unqualified names in database other"},
+		{name: "sequence_own_default", create: "CREATE VIEW src.v AS SELECT nextval('s') AS n", defaultDatabase: "src",
+			want: "CREATE VIEW v AS SELECT nextval('s') AS n"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			lower := tt.lower
