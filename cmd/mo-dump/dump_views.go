@@ -150,6 +150,13 @@ func analyzeDumpView(ctx context.Context, view dumpView, mode viewSQLMode) (view
 	if database == "" && analysis.usesDefaultDatabase {
 		return viewAnalysis{}, fmt.Errorf("analyze view %s.%s: empty default database for unqualified relation", view.name.database, view.name.name)
 	}
+	if view.definition != nil && !view.definition.RadixMagnitude && analysis.radixCast != "" {
+		// No CREATE VIEW reproduces the released binding, so a replay would
+		// silently change the view's values (0.0065 becomes 65.0000).
+		return viewAnalysis{}, fmt.Errorf("view %s.%s has no radix_magnitude marker and may cast a HEX/BIT literal to DECIMAL (%s): "+
+			"it keeps the released value, which a restored CREATE VIEW cannot reproduce; replace the cast with the value the view returns, or leave the view out of the dump",
+			view.name.database, view.name.name, analysis.radixCast)
+	}
 	return analysis, nil
 }
 

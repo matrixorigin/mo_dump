@@ -29,6 +29,10 @@ type viewDefinition struct {
 	DefaultDatabase     string
 	SQLMode             *string `json:"sql_mode"`
 	LowerCaseTableNames *int64  `json:"lower_case_table_names"`
+	// Servers since matrixone d371acfd01 stamp every view they author; an
+	// unstamped view keeps the released binding of an explicit DECIMAL cast
+	// of a HEX/BIT literal, which no replayed CREATE VIEW can reproduce.
+	RadixMagnitude bool `json:"radix_magnitude"`
 }
 
 func (d viewDefinition) parserMode(catalogMode viewSQLMode) (viewSQLMode, error) {

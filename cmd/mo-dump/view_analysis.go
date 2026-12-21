@@ -30,6 +30,8 @@ type viewAnalysis struct {
 	advisory            map[viewName]struct{}
 	usesDefaultDatabase bool
 	create              string
+	// radixCast is the first explicit DECIMAL cast of a HEX/BIT literal.
+	radixCast string
 }
 
 func analyzeView(ctx context.Context, database, ddl string, mode viewSQLMode) (viewAnalysis, error) {
@@ -78,6 +80,9 @@ func analyzeView(ctx context.Context, database, ddl string, mode viewSQLMode) (v
 		return viewAnalysis{}, err
 	}
 	analysis := viewAnalysis{references: collector.refs, usesDefaultDatabase: collector.usesDefaultDatabase, create: ddl}
+	if cast := radixDecimalCast(query); cast != nil {
+		analysis.radixCast = tree.String(cast, dialect.MYSQL)
+	}
 	// Required expansion finishes first. Optional prerequisites can improve
 	// portability to older eager binders, but never invalidate a lazy view.
 	collector.refs = make(map[viewName]struct{})
