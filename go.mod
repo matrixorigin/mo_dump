@@ -134,3 +134,7 @@ require (
 )
 
 replace github.com/elastic/gosigar => github.com/matrixorigin/gosigar v0.14.3-0.20241204071856-40aab500bfac
+
+// The parser of matrixorigin/matrixone#35316 (ANY SHORTEST), approved and not merged yet;
+// move the require above to its merge commit and drop this line once it merges.
+replace github.com/matrixorigin/matrixone => github.com/zuyu/matrixone v0.0.0-20261221013014-6ac826063c69
