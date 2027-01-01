@@ -233,7 +233,7 @@ func TestShowInsertRows(t *testing.T) {
 				return buf
 			}}
 			var id sql.RawBytes
-			err = showInsert(rows, []any{&id}, []*Column{{Name: "id", Type: "INT"}}, "t", pool, tc.bufferSize, out)
+			err = showInsert(rows, []any{&id}, []*Column{{Name: "id", Type: "INT"}}, quoteIdentifier("t"), pool, tc.bufferSize, out)
 			require.ErrorIs(t, err, tc.err)
 			for _, buf := range buffers {
 				require.Zero(t, buf.Len(), "pooled buffers must be reset on every return path")
@@ -258,7 +258,7 @@ func TestShowInsertScanError(t *testing.T) {
 		buffers = append(buffers, buf)
 		return buf
 	}}
-	err = showInsert(rows, nil, nil, "t", pool, 1024, sinkOver(&bytes.Buffer{}))
+	err = showInsert(rows, nil, nil, quoteIdentifier("t"), pool, 1024, sinkOver(&bytes.Buffer{}))
 	require.ErrorContains(t, err, "expected 1 destination arguments")
 	for _, buf := range buffers {
 		require.Zero(t, buf.Len())
@@ -354,7 +354,7 @@ func TestGenOutputClosesRows(t *testing.T) {
 			mock.ExpectQuery("select * from `" + database + "`.`t`").WillReturnRows(rows).RowsWillBeClosed()
 			mock.ExpectClose()
 			pool := &sync.Pool{New: func() any { return &bytes.Buffer{} }}
-			err := genOutput(database, "t", out, pool, 29, true, &conf, "")
+			err := genOutput(database, "t", "", out, pool, 29, true, &conf, "")
 			switch mode {
 			case "sql_cancel":
 				require.ErrorIs(t, err, context.Canceled)
@@ -666,7 +666,7 @@ func TestShowInsertBit(t *testing.T) {
 
 	var id, bit sql.RawBytes
 	pool := &sync.Pool{New: func() any { return new(bytes.Buffer) }}
-	err = showInsert(rows, []any{&id, &bit}, []*Column{{Name: "id", Type: "INT"}, {Name: "b", Type: "BIT"}}, "t", pool, defaultNetBufferLength, sink)
+	err = showInsert(rows, []any{&id, &bit}, []*Column{{Name: "id", Type: "INT"}, {Name: "b", Type: "BIT"}}, quoteIdentifier("t"), pool, defaultNetBufferLength, sink)
 	require.NoError(t, err)
 	require.NoError(t, rows.Err())
 	got, err := os.ReadFile(sinkFile.Name())
@@ -1004,7 +1004,7 @@ func Test_showInsertOversizedRow(t *testing.T) {
 	bufPool := &sync.Pool{New: func() any { return &bytes.Buffer{} }}
 
 	var bb bytes.Buffer
-	err = showInsert(r, args, cols, "t", bufPool, 1024, sinkOver(&bb))
+	err = showInsert(r, args, cols, quoteIdentifier("t"), bufPool, 1024, sinkOver(&bb))
 	out := bb.String()
 
 	require.Nil(t, err)

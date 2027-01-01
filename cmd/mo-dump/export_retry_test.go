@@ -135,7 +135,7 @@ func TestGenOutputBadConnRetry(t *testing.T) {
 			t.Cleanup(func() { conn = oldConn })
 			out, expectFile := exportTestSink(t)
 			pool := &sync.Pool{New: func() any { return &bytes.Buffer{} }}
-			err := genOutput("db", "t", out, pool, 29, true, &csvConfig{}, "id > 0")
+			err := genOutput("db", "t", "", out, pool, 29, true, &csvConfig{}, "id > 0")
 			if err != tc.wantErr {
 				t.Fatalf("error = %v, want original error %v", err, tc.wantErr)
 			}

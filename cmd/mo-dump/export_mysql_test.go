@@ -200,7 +200,7 @@ func TestGenOutputUnfinishedRows(t *testing.T) {
 			go func() {
 				defer close(finished)
 				pool := &sync.Pool{New: func() any { return &bytes.Buffer{} }}
-				gotErr = genOutput(database, "t", sink, pool, 29, true, &conf, "")
+				gotErr = genOutput(database, "t", "", sink, pool, 29, true, &conf, "")
 			}()
 			t.Cleanup(func() {
 				stop()
