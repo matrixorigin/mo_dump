@@ -29,6 +29,9 @@ type viewDefinition struct {
 	DefaultDatabase     string
 	SQLMode             *string `json:"sql_mode"`
 	LowerCaseTableNames *int64  `json:"lower_case_table_names"`
+	// The CTE scope generation the server binds the definition with. Servers
+	// stamp every definition they author; older definitions have none.
+	CTEScopeProtocol *int64 `json:"cte_scope_protocol"`
 }
 
 func (d viewDefinition) parserMode(catalogMode viewSQLMode) (viewSQLMode, error) {
@@ -42,6 +45,14 @@ func (d viewDefinition) parserMode(catalogMode viewSQLMode) (viewSQLMode, error)
 	}
 	if mode.lowerCaseTableNames < 0 || mode.lowerCaseTableNames > 2 {
 		return mode, fmt.Errorf("unsupported persisted lower_case_table_names: %d", mode.lowerCaseTableNames)
+	}
+	switch {
+	case d.CTEScopeProtocol == nil:
+		mode.cteScope = cteScopeUnmarked
+	case *d.CTEScopeProtocol == currentCTEScopeProtocol:
+		mode.cteScope = cteScopeCurrent
+	default:
+		return mode, fmt.Errorf("unsupported persisted cte_scope_protocol: %d", *d.CTEScopeProtocol)
 	}
 	return mode, nil
 }
