@@ -413,7 +413,7 @@ func (opt *Options) dumpData(ctx context.Context, out *dumpSink) error {
 				out.printf("DROP TABLE IF EXISTS %s;\n", quoteIdentifier(tbl.Name))
 				showCreateTable(out, create, false)
 				if !opt.noData {
-					err = genOutput(db, tbl.Name, out, bufPool, opt.netBufferLength, opt.localInfile, &opt.csvConf, opt.where)
+					err = genOutput(db, tbl.Name, create, out, bufPool, opt.netBufferLength, opt.localInfile, &opt.csvConf, opt.where)
 					if err != nil {
 						return err
 					}
@@ -794,7 +794,7 @@ func getCreateTable(db, tbl string) (string, error) {
 	return create, nil
 }
 
-func showInsert(r *sql.Rows, args []any, cols []*Column, tbl string, bufPool *sync.Pool, netBufferLength int, out *dumpSink) error {
+func showInsert(r *sql.Rows, args []any, cols []*Column, target string, bufPool *sync.Pool, netBufferLength int, out *dumpSink) error {
 	var err error
 	buf := bufPool.Get().(*bytes.Buffer)
 	defer func() {
@@ -807,9 +807,9 @@ func showInsert(r *sql.Rows, args []any, cols []*Column, tbl string, bufPool *sy
 		bufPool.Put(curBuf)
 	}()
 	buf.Grow(netBufferLength)
-	initInert := "INSERT INTO " + quoteIdentifier(tbl) + " VALUES "
+	insertPrefix := "INSERT INTO " + target + " VALUES "
 	for {
-		buf.WriteString(initInert)
+		buf.WriteString(insertPrefix)
 		preLen := buf.Len()
 		first := true
 		if curBuf.Len() > 0 {
@@ -1053,8 +1053,19 @@ func csvFieldNeedsQuote(field string, delim rune) bool {
 	return strings.ContainsRune(field, delim) || strings.ContainsAny(field, "\"\r\n")
 }
 
-func genOutput(db string, tbl string, out *dumpSink, bufPool *sync.Pool, netBufferLength int, localInfile bool, csvConf *csvConfig, condition string) (err error) {
-	querySql := "select * from " + quoteIdentifier(db) + "." + quoteIdentifier(tbl)
+func genOutput(db, tbl, create string, out *dumpSink, bufPool *sync.Pool, netBufferLength int, localInfile bool, csvConf *csvConfig, condition string) (err error) {
+	projection, target := "*", quoteIdentifier(tbl)
+	if !csvConf.enable {
+		columns, err := insertColumns(create)
+		if err != nil {
+			return fmt.Errorf("dump %s.%s: %w", db, tbl, err)
+		}
+		if columns != "" {
+			projection = columns
+			target += " (" + columns + ")"
+		}
+	}
+	querySql := "select " + projection + " from " + quoteIdentifier(db) + "." + quoteIdentifier(tbl)
 	if condition != "" {
 		querySql += " where " + condition
 	}
@@ -1112,7 +1123,7 @@ func genOutput(db string, tbl string, out *dumpSink, bufPool *sync.Pool, netBuff
 		rowResults = append(rowResults, &v)
 	}
 	if !csvConf.enable {
-		return showInsert(r, rowResults, cols, tbl, bufPool, netBufferLength, out)
+		return showInsert(r, rowResults, cols, target, bufPool, netBufferLength, out)
 	}
 	return showLoad(r, rowResults, cols, db, tbl, localInfile, csvConf, out)
 }

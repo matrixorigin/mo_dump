@@ -218,7 +218,7 @@ func TestIdentifierQueryErrors(t *testing.T) {
 		{"table", "show create table `d'``b`.`a'``b`", func() error { _, err := getCreateTable("d'`b", "a'`b"); return err }},
 		{"view", "select relname,viewdef from mo_catalog.mo_tables where reldatabase = ? and relkind = 'v' and account_id = current_account_id() and relname in (?)", func() error { _, err := getDumpView(context.Background(), "d'`b", "a'`b", false); return err }},
 		{"select", "select * from `d'``b`.`a'``b`", func() error {
-			return genOutput("d'`b", "a'`b", sinkOver(os.Stdout), nil, 1024, false, &csvConfig{}, "")
+			return genOutput("d'`b", "a'`b", "", sinkOver(os.Stdout), nil, 1024, false, &csvConfig{}, "")
 		}},
 	} {
 		t.Run(query.name, func(t *testing.T) {
@@ -334,7 +334,7 @@ func TestLoadIdentifiers(t *testing.T) {
 				sqlmock.NewColumn("id").OfType("INT", int64(1)),
 			).AddRow(1)).RowsWillBeClosed()
 			got := captureIdentifierOutput(t, func() {
-				require.NoError(t, genOutput("d", "a'`\\b", sinkOver(os.Stdout), nil, 1024, local, &csvConfig{enable: true, fieldDelimiter: ','}, ""))
+				require.NoError(t, genOutput("d", "a'`\\b", "", sinkOver(os.Stdout), nil, 1024, local, &csvConfig{enable: true, fieldDelimiter: ','}, ""))
 			})
 			prefix := "LOAD DATA"
 			if local {
