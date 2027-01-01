@@ -833,11 +833,12 @@ func showInsert(r *sql.Rows, args []any, cols []*Column, target string, bufPool 
 				first = false
 			}
 
-			for i, v := range args {
+			for i, col := range cols {
+				v := args[i]
 				if i > 0 {
 					curBuf.WriteString(",")
 				}
-				if strings.ToLower(cols[i].Type) == "blob" {
+				if strings.ToLower(col.Type) == "blob" {
 					ret := *(v.(*sql.RawBytes))
 					if ret == nil {
 						curBuf.WriteString("NULL")
@@ -850,7 +851,7 @@ func showInsert(r *sql.Rows, args []any, cols []*Column, target string, bufPool 
 						}
 					}
 				} else {
-					curBuf.WriteString(convertValue(v, cols[i].Type))
+					curBuf.WriteString(convertValue(v, col.Type))
 				}
 			}
 			curBuf.WriteString(")")
@@ -1054,16 +1055,20 @@ func csvFieldNeedsQuote(field string, delim rune) bool {
 }
 
 func genOutput(db, tbl, create string, out *dumpSink, bufPool *sync.Pool, netBufferLength int, localInfile bool, csvConf *csvConfig, condition string) (err error) {
-	projection, target := "*", quoteIdentifier(tbl)
+	columns := "*"
 	if !csvConf.enable {
-		columns, err := insertColumns(create)
+		columns, err = insertColumns(create)
 		if err != nil {
 			return fmt.Errorf("dump %s.%s: %w", db, tbl, err)
 		}
-		if columns != "" {
-			projection = columns
-			target += " (" + columns + ")"
-		}
+	}
+	projection, target := columns, quoteIdentifier(tbl)
+	if columns != "*" {
+		target += " (" + columns + ")"
+	}
+	if columns == "" {
+		// Keep one result per matching row so each becomes an empty VALUES tuple.
+		projection = "1"
 	}
 	querySql := "select " + projection + " from " + quoteIdentifier(db) + "." + quoteIdentifier(tbl)
 	if condition != "" {
@@ -1123,6 +1128,9 @@ func genOutput(db, tbl, create string, out *dumpSink, bufPool *sync.Pool, netBuf
 		rowResults = append(rowResults, &v)
 	}
 	if !csvConf.enable {
+		if columns == "" {
+			cols = nil // Scan the constant but never serialize it.
+		}
 		return showInsert(r, rowResults, cols, target, bufPool, netBufferLength, out)
 	}
 	return showLoad(r, rowResults, cols, db, tbl, localInfile, csvConf, out)

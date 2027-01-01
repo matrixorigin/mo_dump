@@ -23,11 +23,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
-// insertColumns returns the shared SELECT and INSERT list, or "" for
+// insertColumns returns quoted writable names, "" for zero names, or "*" for
 // ordinary tables. SHOW CREATE emits GENERATED ALWAYS for both storage modes.
 func insertColumns(create string) (string, error) {
 	if !strings.Contains(create, "GENERATED ALWAYS") {
-		return "", nil
+		return "*", nil
 	}
 	stmt, err := mysql.ParseOne(context.Background(), create, 0)
 	if err != nil {
@@ -55,10 +55,7 @@ columns:
 		names = append(names, quoteIdentifier(col.Name.ColNameOrigin()))
 	}
 	if !generated {
-		return "", nil
-	}
-	if len(names) == 0 {
-		return "", fmt.Errorf("table has no writable columns")
+		return "*", nil
 	}
 	return strings.Join(names, ", "), nil
 }
